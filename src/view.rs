@@ -20,7 +20,7 @@ type Row = crate::row::Row<Action>;
 const PANEL: usize = 48;
 const WIDE: usize = 100;
 /// How many of the terminal's pixels wide a pixel of the map can be; `Action::Pixels` goes through these.
-const SIDES: [usize; 5] = [1, 2, 3, 4, 6];
+pub const SIDES: [usize; 5] = [1, 2, 3, 4, 6];
 /// The color of what has no address: the lines between tiles, and the end of the map.
 const NOWHERE: Color = [0, 0, 0];
 /// The colors of the frames around the selection, and around its copies.

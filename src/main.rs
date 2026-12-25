@@ -18,6 +18,7 @@ mod terminal;
 mod view;
 
 use std::ffi::OsString;
+use std::io::IsTerminal;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -119,21 +120,26 @@ fn settings_file() -> Option<PathBuf> {
 
 /// Show the scans that `paths` name: scan files, or else the filesystem's own (see USAGE).
 fn view(paths: &[PathBuf]) -> Result<(), String> {
-    let is_file = |path: &PathBuf| path.extension().is_some_and(|extension| extension == "scan");
-    let source = if paths.iter().all(is_file) {
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return Err("the map needs a terminal".to_string());
+    }
+    let source = if paths.iter().all(|path| store::is_scan(path)) {
         view::Source { files: paths.to_vec(), directory: None, devices: None }
     } else {
         let devices = disk::find_devices(paths)?;
         let directory = scans_of(disk::superblock(&devices)?.fsid)?;
-        if store::list(&directory).is_empty() {
+        if !store::list(&directory).iter().any(|(_, path)| store::read_outline(path).is_ok()) {
             make_scan(paths, Duration::from_secs(5), None)?;
         }
         view::Source { files: store::list(&directory).into_iter().map(|(_, path)| path).collect(), directory: Some(directory), devices: Some(devices) }
     };
     let settings = settings_file();
-    // "none" is for characters instead of pixels.
-    let remembered = settings.as_ref().and_then(|path| std::fs::read_to_string(path).ok());
-    let before = remembered.map_or(Some(1), |text| text.trim().parse().ok().filter(|side| (1..=16).contains(side)));
+    let remembered = settings.as_ref().and_then(|path| std::fs::read_to_string(path).ok()).unwrap_or_default();
+    let before = match remembered.trim() {
+        // Characters instead of pixels.
+        "none" => None,
+        text => text.parse().ok().filter(|side| view::SIDES.contains(side)).or(Some(1)),
+    };
     let after = view::show(source, before)?;
     if let Some(path) = settings.filter(|_| after != before) {
         let text = after.map_or("none".to_string(), |side| side.to_string());

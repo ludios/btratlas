@@ -436,6 +436,13 @@ fn split_outline(file: &[u8]) -> Damaged<(&[u8], &[u8])> {
     usize::try_from(u64::from_le_bytes(*length)).ok().and_then(|length| rest.split_at_checked(length)).ok_or("it is cut short")
 }
 
+/// Whether `path` is a scan file, of any version of btrview.
+pub fn is_scan(path: &Path) -> bool {
+    let mut start = [0; MAGIC.len() - 1];
+    let is_read = std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) && File::open(path).and_then(|mut file| file.read_exact(&mut start)).is_ok();
+    is_read && MAGIC.starts_with(&start)
+}
+
 /// Read the scan file `path`.
 pub fn read(path: &Path) -> Result<Scan, String> {
     let file = std::fs::read(path).map_err(|error| format!("can't read {}: {error}", path.display()))?;

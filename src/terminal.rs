@@ -2,7 +2,7 @@
 
 use crate::sixel;
 use std::fs::File;
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -213,12 +213,12 @@ pub struct Terminal {
 impl Terminal {
     /// Fails unless standard input and standard output are terminals.
     pub fn take() -> Result<Terminal, String> {
+        let explain = |error: io::Error| format!("can't use the terminal: {error}");
         let mut settings: libc::termios = unsafe { std::mem::zeroed() };
-        if !io::stdout().is_terminal() || unsafe { libc::tcgetattr(0, &mut settings) } != 0 {
-            return Err("the map needs a terminal".to_string());
+        if unsafe { libc::tcgetattr(0, &mut settings) } != 0 {
+            return Err(explain(io::Error::last_os_error()));
         }
         let settings = SETTINGS.get_or_init(|| settings);
-        let explain = |error: io::Error| format!("can't use the terminal: {error}");
         let input = File::from(io::stdin().as_fd().try_clone_to_owned().map_err(explain)?);
         for (signal, handler) in [(libc::SIGWINCH, on_redraw as extern "C" fn(libc::c_int)), (libc::SIGCONT, on_redraw), (libc::SIGINT, on_stop), (libc::SIGTERM, on_stop), (libc::SIGHUP, on_stop)] {
             let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
