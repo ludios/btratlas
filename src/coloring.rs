@@ -4,6 +4,7 @@
 use crate::format::{Compression, Flags, kept_ranges, tree};
 use crate::model::{Checksums, Content, Data, Extent, FileFacts, Form, Group, Sample, Scan};
 use crate::parallel;
+use std::cmp::Ordering;
 use std::collections::HashMap;
 
 /// Red, green and blue, from 0 to 255.
@@ -101,12 +102,12 @@ impl Coloring {
                 "btrfs gives out the space of its devices in two steps. First it makes a chunk, usually 1 GiB on one device or on several, which is for data, for metadata, or for system data. Then it allocates extents in the chunk. So space can be free in two ways: in no chunk yet, and free inside a chunk, where it can only be used for what the chunk is for.",
                 "Metadata is made of btrees: one for each subvolume, which has its files' names, inodes and small files, and others for the whole filesystem. The extent tree lists everything that is allocated. The checksum tree has a checksum for each sector of data. The chunk tree says where chunks are, and is what the system chunks are for.",
                 "By default, metadata is stored twice (DUP on one device, RAID1 on several), so the map of the devices shows each metadata chunk in two places.",
-                "Data has no checksums if its file has the attribute \"no copy on write\" (chattr +C), or if the filesystem is mounted with nodatasum. Preallocated space was reserved by fallocate and not written to yet.",
+                "Data has no checksums if its file has the attribute \"no copy on write\" (chattr +C), or if it was written while the filesystem was mounted with nodatasum. Preallocated space was reserved by fallocate and not written to yet.",
             ],
             Coloring::Fullness => &[
                 "A chunk that is mostly empty still takes its full size from the devices. If no unallocated space is left, btrfs can't make a chunk for metadata, and writes can fail with \"No space left on device\" while df shows free space.",
-                "btrfs balance start -dusage=N picks the data chunks of which less than N percent is used, and writes all that is in them to other chunks, so that it can delete them. -musage=N does so for metadata, and for system chunks too. The chunks that it would pick have the color of picks here; [ and ] change N.",
-                "Beside the map are, for each N, how many chunks that is, and how much is in them. Balance has to write that much again. How many chunks are gone at the end depends on how much the other chunks have room for.",
+                "btrfs balance start -dusage=N picks the data chunks of which less than N percent is used (or nothing, if N is 0), and writes all that is in them to other chunks, so that it can delete them. -musage=N does so for metadata, and for system chunks too. The chunks that it would pick have the color of picks here; [ and ] change N.",
+                "Beside the map are, for each N, how many chunks that is, and how much is in them. Balance has to write that much again, in as many copies as the profile has. How many chunks are gone at the end depends on how much the other chunks have room for.",
             ],
             Coloring::FreeSpace => &[
                 "btrfs writes data in extents that are each in one piece. A file that is written into short free ranges gets many short extents. So 10 GB free in ranges of 16 KiB is worth less than the same in ranges of 100 MB.",
@@ -118,19 +119,19 @@ impl Coloring {
                 "Since Linux 6.3, btrfs tries to keep extents of like size together: up to 128 KiB, up to 8 MiB, and longer ones each go to chunks of their own, as long as there are any. Then what small files leave behind doesn't break up the space for large ones. The limits between the colors include these two.",
             ],
             Coloring::Age => &[
-                "Each extent has the number of the transaction that wrote it, its generation. btrfs ends a transaction every 30 seconds, or sooner. The times here are estimates: btrview finds out when a generation was from inodes, which have both the generation and the time at which they were created.",
+                "Each extent has the number of the transaction that wrote it, its generation. btrfs ends a transaction after 30 seconds (unless it is mounted with another commit interval), or sooner. The times here are estimates: btrview finds out when a generation was from inodes, which have both the generation and the time at which they were created.",
                 "This is the age of the extent and not of the file. Balance and defragmentation write the same data to new extents, and deduplication can make an old file use a new one.",
-                "btrfs never writes over data in place. A changed block goes somewhere else, so new extents show where btrfs is allocating now.",
+                "btrfs doesn't write over data in place, except in files with the attribute \"no copy on write\". A changed block goes somewhere else, so new extents show where btrfs is allocating now.",
             ],
             Coloring::Changes => &[
                 "This compares the scan with the one before it. If a place was written to more than once in between, only the last time shows.",
-                "Replaced means that another extent was there before. That space was freed and then used again, which btrfs does only after the transaction that freed it has ended.",
+                "Replaced means that another extent was at that place before. That space was freed and then used again, which btrfs does only after the transaction that freed it has ended.",
                 "An extent gets used from more places when a file is copied with a reflink, when a snapshot shares it, or when a program such as bees finds a second copy and merges the two.",
             ],
             Coloring::Compression => &[
-                "btrfs compresses data in pieces of up to 128 KiB, and keeps the result only if it is at least one sector (4 KiB) shorter. Each piece is an extent of its own.",
+                "btrfs compresses data in pieces of up to 128 KiB, and keeps the result only if it is at least one sector (usually 4 KiB) shorter. Each piece is an extent of its own.",
                 "With mount options such as compress=zstd, btrfs looks at the start of a file first. If the start doesn't shrink, it marks the file as incompressible and never tries again, even if the rest would shrink. compress-force always tries.",
-                "For extents that aren't compressed, btrview reads a piece of up to 16 KiB and compresses it with zstd, level 3. Such a small piece shrinks less than the 128 KiB that btrfs would compress, so the saving is more likely higher than shown. Each scan samples more extents.",
+                "For extents that aren't compressed, btrview reads a piece of up to 16 KiB and compresses it with zstd, level 3. Such a small piece shrinks less than the 128 KiB that btrfs would compress, so the saving is more likely higher than shown. Each scan samples more extents, as far as its time allows.",
             ],
             Coloring::Entropy => &[
                 "Entropy is how many bits of information each byte has, if one only counts how often each byte value occurs. Text has 4 to 5, machine code about 6, and data that is compressed or encrypted almost 8.",
@@ -143,16 +144,16 @@ impl Coloring {
                 "An extent takes up its space until the last reference is gone. Extents with very many references make balance slow, because it has to update each of them.",
             ],
             Coloring::Waste => &[
-                "A copy is an extent whose bytes are the same as those of another extent, by their checksums. A deduplicating program could merge the two. This finds only whole extents that are the same, and no extents of less than 8 KiB (with CRC-32C).",
+                "A copy is an extent whose bytes are the same as those of another extent, by their checksums. A deduplicating program could compare the two and merge them. This finds only whole extents that are the same, and doesn't look at extents with less than 8 bytes of checksums (with CRC-32C, those of one sector).",
                 "Extents never shrink. If a part of a file is overwritten, the new data goes to a new extent, and the old one stays whole as long as any part of it is used. The part that nothing uses is dead: it can't be read or allocated. btrfs filesystem defragment frees it by writing the file again, which also undoes sharing with snapshots and reflinks.",
                 "Sectors that are all zeros take up space that a hole in the file wouldn't. fallocate --dig-holes makes holes of them. Dead parts and zeros are drawn at the end and the start of their extent, wherever in it they are.",
             ],
             Coloring::Owner => &[
                 "Each extent is drawn as belonging to the first subvolume that refers to it, though others may share it. Subvolumes have the numbers that btrfs subvolume list shows; 5 is the top level of the filesystem.",
-                "The subvolumes with the most data have colors of their own.",
+                "The subvolumes to which most of the space belongs have colors of their own.",
             ],
             Coloring::Order => &[
-                "The blocks of a btree can be anywhere in the metadata chunks. Here, a leaf is the brighter, the later its keys come in its tree. Where neighbors in the tree are neighbors on the disk, the color changes smoothly, and reading the tree in order (as find, send or a scrub of metadata do) reads the disk in order. Where it looks like noise, each leaf is somewhere else.",
+                "The blocks of a btree can be anywhere in the metadata chunks. Here, a leaf is the brighter, the later its keys come in its tree. Where neighbors in the tree are neighbors on the disk, the color changes smoothly, and reading the tree in order (as find and btrfs send do) reads the disk in order. Where it looks like noise, each leaf is somewhere else.",
                 "Copy on write causes the noise: whenever a leaf changes, it moves to a new place, and so do all blocks above it, up to the root. i shows for each tree how many leaves are followed closely by the next.",
                 "Balancing the metadata moves blocks in the order of their addresses, so it doesn't sort them.",
             ],
@@ -313,7 +314,7 @@ impl Classes {
 /// takes whole sectors, of `sector_size` bytes.
 fn saving(length: u32, sample: Sample, sector_size: u32) -> u32 {
     let piece = (128 << 10) / sector_size;
-    let saved = |sectors: u32| sectors - (sectors * u32::from(sample.squeezed)).div_ceil(255);
+    let saved = |sectors: u32| sectors.saturating_sub((sectors * u32::from(sample.squeezed)).div_ceil(255).max(1));
     length / piece * saved(piece) + saved(length % piece)
 }
 
@@ -333,8 +334,9 @@ struct Saving {
 /// `scan::read_samples` gives each extent a random rank that is the lower, the longer the extent is,
 /// and samples those with the lowest. So an extent of length L was sampled with the
 /// probability 1 - exp(-L * r), where r is the same for all, and follows from how many were
-/// sampled. Dividing what each sampled extent would save by its probability makes up for those that
-/// weren't sampled (Horvitz and Thompson, 1952).
+/// sampled. Dividing what each sampled extent has and would save by its probability makes up for those that
+/// weren't sampled (Horvitz and Thompson, 1952). What is left of the error is mostly the same in both, so their ratio
+/// is closer to the truth than either (Hájek, 1971).
 fn estimate_saving(scan: &Scan) -> Saving {
     // For each length: how many extents have it, how many of them were sampled, and what those save.
     let mut lengths: HashMap<u32, (f64, f64, f64)> = HashMap::new();
@@ -351,7 +353,8 @@ fn estimate_saving(scan: &Scan) -> Saving {
     let sampled: f64 = lengths.values().map(|length| length.1).sum();
     let expected = |rate: f64| lengths.iter().map(|(&length, &(count, ..))| count * -(-f64::from(length) * rate).exp_m1()).sum::<f64>();
     // By bisection: `expected` rises with the rate. Above the upper end, every extent is sampled.
-    let (mut low, mut high) = (0.0, 64.0);
+    let mut low = 0.0;
+    let mut high = 64.0;
     for _ in 0..100 {
         let middle = (low + high) / 2.0;
         if expected(middle) < sampled {
@@ -360,8 +363,15 @@ fn estimate_saving(scan: &Scan) -> Saving {
             high = middle;
         }
     }
-    let saved = lengths.iter().filter(|(_, length)| length.1 > 0.0).map(|(&length, &(.., saved))| saved / -(-f64::from(length) * high).exp_m1()).sum();
-    Saving { sectors: lengths.iter().map(|(&length, &(count, ..))| f64::from(length) * count).sum(), saved, samples: sampled as u64 }
+    let sectors: f64 = lengths.iter().map(|(&length, &(count, ..))| f64::from(length) * count).sum();
+    let mut sampled_sectors = 0.0;
+    let mut saved = 0.0;
+    for (&length, &(_, sampled, length_saved)) in &lengths {
+        let probability = -(-f64::from(length) * high).exp_m1();
+        sampled_sectors += f64::from(length) * sampled / probability;
+        saved += length_saved / probability;
+    }
+    Saving { sectors, saved: if sampled > 0.0 { saved / sampled_sectors * sectors } else { 0.0 }, samples: sampled as u64 }
 }
 
 /// How many chunks `btrfs balance start` picks with -dusage=`usage` (if `is_data`) or
@@ -501,6 +511,8 @@ fn paint_kind<'a>(scan: &'a Scan, classes: &mut Classes) -> Painter<'a> {
     by_extent(scan, move |extent| match extent.content {
         Content::Tree { .. } => trees[usize::from(extent.owner)],
         Content::Data(Data { file: Some(FileFacts { form: Form::Preallocated, .. }), .. }) => preallocated,
+        // It can be either.
+        Content::Data(Data { checksums: Checksums::None, file: None, .. }) => NOT_READ,
         Content::Data(Data { checksums: Checksums::None, .. }) => no_checksums,
         Content::Data(_) => data,
     })
@@ -509,7 +521,7 @@ fn paint_kind<'a>(scan: &'a Scan, classes: &mut Classes) -> Painter<'a> {
 fn paint_fullness<'a>(scan: &'a Scan, usage: u32, classes: &mut Classes) -> Painter<'a> {
     let names = ["under 10%", "10 to 20%", "20 to 30%", "30 to 40%", "40 to 50%", "50 to 60%", "60 to 70%", "70 to 80%", "80 to 90%", "90% and more"];
     let first = classes.add_all(&names, &[0x2c5c97, 0x326aaf, 0x3879c8, 0x3f88e1, 0x4597fb, 0x65a9fe, 0x83b9ff, 0xa1cafe, 0xbddafe, 0xd9eaff]);
-    let picked = classes.add(format!("balance picks: under {usage}%"), 0xf58427);
+    let picked = classes.add(if usage == 0 { "balance picks: empty".to_string() } else { format!("balance picks: under {usage}%") }, 0xf58427);
     Box::new(move |group| {
         let tenth = ((group.fullness() * 10.0) as u8).min(9);
         let class = if is_picked(group, usage) { picked } else { first + tenth };
@@ -560,6 +572,11 @@ fn paint_age<'a>(scan: &'a Scan, classes: &mut Classes) -> Painter<'a> {
     })
 }
 
+/// The block group of `scan` that is the same one as `group`, which is of another scan.
+fn same_group<'a>(scan: &'a Scan, group: &Group) -> Option<&'a Group> {
+    scan.group_at(group.start).filter(|same| same.start == group.start && same.chunk == group.chunk)
+}
+
 fn paint_changes<'a>(scan: &'a Scan, previous: Option<&'a Scan>, classes: &mut Classes) -> Painter<'a> {
     let same = classes.add("unchanged", PLAIN);
     let written = classes.add("written", 0x5ccb4c);
@@ -571,8 +588,11 @@ fn paint_changes<'a>(scan: &'a Scan, previous: Option<&'a Scan>, classes: &mut C
         return by_extent(scan, |_| NOT_READ);
     };
     Box::new(move |group| {
-        let old = previous.group_at(group.start).filter(|old| old.start == group.start && old.chunk.length == group.chunk.length);
-        let old = old.map_or(&[][..], |old| &old.extents);
+        let old_group = same_group(previous, group);
+        let old = old_group.map_or(&[][..], |old| &old.extents);
+        // What was at a place where the last scan has no extent: nothing, if it had time to read all of them.
+        let is_complete = old_group.is_none_or(|old| old.used == old.extents.iter().map(|extent| u64::from(extent.length) * u64::from(scan.sector_size)).sum::<u64>());
+        let elsewhere = if is_complete { written } else { NOT_READ };
         // The old extents before this one end before the part that is painted.
         let mut next = 0;
         paint_parts(group, scan.sector_size, |part, runs| {
@@ -583,19 +603,24 @@ fn paint_changes<'a>(scan: &'a Scan, previous: Option<&'a Scan>, classes: &mut C
             }
             match part {
                 Part::Extent(extent) => {
-                    let was_there = old.get(next).filter(|old| old.start < extent.start + extent.length);
-                    let class = match was_there {
-                        Some(old) if (old.start, old.length, old.generation) == (extent.start, extent.length, extent.generation) => match extent.references.cmp(&old.references) {
-                            std::cmp::Ordering::Equal => same,
-                            std::cmp::Ordering::Greater => more,
-                            std::cmp::Ordering::Less => fewer,
-                        },
+                    if let Some(old) = old.get(next).filter(|old| (old.start, old.length, old.generation) == (extent.start, extent.length, extent.generation)) {
+                        let class = match extent.references.cmp(&old.references) {
+                            Ordering::Equal => same,
+                            Ordering::Greater => more,
+                            Ordering::Less => fewer,
+                        };
+                        return runs.add(extent.length, class);
+                    }
+                    if u64::from(extent.generation) <= previous.generation {
                         // It was there before, so it is the last scan that didn't get to it.
-                        _ if u64::from(extent.generation) <= previous.generation => NOT_READ,
-                        Some(_) => replaced,
-                        None => written,
-                    };
-                    runs.add(extent.length, class);
+                        return runs.add(extent.length, NOT_READ);
+                    }
+                    let end = extent.start + extent.length;
+                    for old in old[next..].iter().take_while(|old| old.start < end) {
+                        runs.add(old.start.saturating_sub(runs.end()), elsewhere);
+                        runs.add(end.min(old.start + old.length) - runs.end(), replaced);
+                    }
+                    runs.add(end - runs.end(), elsewhere);
                 }
                 Part::Free(start, length) => {
                     let end = start + length;
@@ -665,6 +690,7 @@ fn paint_waste<'a>(scan: &'a Scan, classes: &mut Classes) -> Painter<'a> {
     Box::new(move |group| {
         paint_parts(group, scan.sector_size, |part, runs| match part {
             Part::Free(_, length) => runs.add(length, FREE),
+            Part::Extent(&Extent { length, content: Content::Data(Data { checksums: Checksums::Unknown, .. } | Data { file: None, .. }), .. }) => runs.add(length, NOT_READ),
             Part::Extent(&Extent { length, content: Content::Data(data), .. }) if !data.is_copy => {
                 let share = dead_share(data).unwrap_or(0.0);
                 let dead_sectors = (f64::from(length) * share).round() as u32;
@@ -740,7 +766,9 @@ fn summarize(coloring: Coloring, subject: Subject, painting: &Painting) -> Optio
             let used = |scan: &Scan| scan.groups.iter().map(|group| group.used).sum::<u64>();
             let (now, before) = (used(subject.scan), used(previous));
             let change = if now >= before { format!("{} more", amount(now - before)) } else { format!("{} less", amount(before - now)) };
-            Some(format!("{} written or replaced, {} freed; {change} is used than before", amount(total("written") + total("replaced")), amount(total("freed"))))
+            let gone: u64 = previous.groups.iter().filter(|old| same_group(subject.scan, old).is_none()).map(|old| old.used).sum();
+            let gone = if gone > 0 { format!(" and {} in chunks that are gone", amount(gone)) } else { String::new() };
+            Some(format!("{} written or replaced, {} freed{gone}; {change} is used than before", amount(total("written") + total("replaced")), amount(total("freed"))))
         }
         Coloring::Compression => {
             let Saving { sectors, saved, samples } = estimate_saving(subject.scan);
@@ -749,8 +777,10 @@ fn summarize(coloring: Coloring, subject: Subject, painting: &Painting) -> Optio
         }
         Coloring::Waste => Some(format!("{} of copies, {} dead, {} of zeros", amount(total("copy of another extent")), amount(total("dead: part of no file")), amount(total("zeros")))),
         Coloring::Order => {
-            let (leaves, followed) = subject.scan.trees.iter().fold((0, 0), |(leaves, followed), tree| (leaves + tree.leaves, followed + tree.followed));
-            (leaves > 0).then(|| format!("{:.0}% of the leaves have the next one in the MiB after them", followed as f64 / leaves as f64 * 100.0))
+            // The last leaf of a tree has none after it.
+            let pairs: u64 = subject.scan.trees.iter().map(|tree| tree.leaves.saturating_sub(1)).sum();
+            let followed: u64 = subject.scan.trees.iter().map(|tree| tree.followed).sum();
+            (pairs > 0).then(|| format!("{:.0}% of the leaves have the next one in the MiB after them", followed as f64 / pairs as f64 * 100.0))
         }
         _ => None,
     }
@@ -856,7 +886,8 @@ mod tests {
             (100, "freed"),
             (200, "free in chunks"),
             (250, "freed"),
-            (350, "replaced"),
+            (300, "replaced"),
+            (350, "written"),
             (400, "free in chunks"),
             (410, "written"),
             (500, "free in chunks"),
@@ -903,7 +934,7 @@ mod tests {
         let file = FileFacts { form: Form::Written(Compression::Zstd), ram_sectors: 400, dead_sectors: Some(200), counted: 1 };
         half.content = Content::Data(Data { file: Some(file), zero_sectors: 10, checksums: Checksums::All, ..Data::default() });
         let mut copy = extent(200, 10, 3);
-        copy.content = Content::Data(Data { is_copy: true, checksums: Checksums::All, ..Data::default() });
+        copy.content = Content::Data(Data { file: Some(file), is_copy: true, checksums: Checksums::All, ..Data::default() });
         let expected = [(10, "zeros"), (50, "in use"), (100, "dead: part of no file"), (200, "free in chunks"), (210, "copy of another extent"), (900, "free in chunks"), (1600, "not read by the scan")];
         assert_eq!(runs(Coloring::Waste, &scan(9, vec![half, copy]), None), named(&expected));
     }
@@ -937,6 +968,9 @@ mod tests {
         assert_eq!(saving(33, halved, 4096), 16);
         assert_eq!(saving(8, halved, 16384), 4);
         assert_eq!(saving(100, Sample { entropy: 0, squeezed: 255 }, 4096), 0);
+        // Each piece of 32 sectors still takes one.
+        assert_eq!(saving(1, Sample { entropy: 0, squeezed: 0 }, 4096), 0);
+        assert_eq!(saving(65, Sample { entropy: 0, squeezed: 0 }, 4096), 62);
     }
 
     #[test]
