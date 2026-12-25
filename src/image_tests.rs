@@ -1,0 +1,155 @@
+//! Tests of whole scans, of images that mkfs.btrfs fills without root.
+
+use crate::format::{Compression, Flags, SUPERBLOCKS, crc32c};
+use crate::model::{Checksums, Content, Data, FileFacts, Form, Scan};
+use crate::{scan, store};
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+const MIB: usize = 1 << 20;
+
+/// A directory that is deleted at the end of a test.
+struct Directory(PathBuf);
+
+impl Directory {
+    fn new() -> Directory {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let path = std::env::temp_dir().join(format!("btrview-test.{}.{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir(&path).expect("the directory can be made");
+        Directory(path)
+    }
+}
+
+impl Drop for Directory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// `length` bytes that don't compress, different for each `seed`.
+fn noise(seed: u64, length: usize) -> Vec<u8> {
+    let mut state = seed;
+    let words = std::iter::repeat_with(|| {
+        // SplitMix64.
+        state = state.wrapping_add(0x9e3779b97f4a7c15);
+        let mut value = state;
+        value = (value ^ value >> 30).wrapping_mul(0xbf58476d1ce4e5b9);
+        value = (value ^ value >> 27).wrapping_mul(0x94d049bb133111eb);
+        (value ^ value >> 31).to_le_bytes()
+    });
+    words.flatten().take(length).collect()
+}
+
+/// Make an image with mkfs.btrfs and `options` in `directory`, that has: 2 files of 1 MiB with the same
+/// noise, one with 3 MiB of text, no line of which is there twice, one with 1 MiB of zeros, and 1000
+/// small ones.
+fn make_image(directory: &Path, options: &[&str]) -> PathBuf {
+    let root = directory.join("root");
+    std::fs::create_dir(&root).expect("the directory can be made");
+    let write = |name: String, data: &[u8]| std::fs::write(root.join(name), data).expect("the file can be written");
+    write("noise".to_string(), &noise(1, MIB));
+    write("same noise".to_string(), &noise(1, MIB));
+    write("zeros".to_string(), &vec![0; MIB]);
+    let text: String = (0..).map(|line| format!("line {line} has the square {}\n", line as u64 * line as u64)).take(200_000).collect();
+    write("text".to_string(), &text.as_bytes()[..3 * MIB]);
+    for index in 0..1000 {
+        write(format!("small {index}"), &noise(index, 100));
+    }
+    let image = directory.join("image");
+    std::fs::File::create(&image).and_then(|file| file.set_len(300 << 20)).expect("the image can be made");
+    let output = Command::new("mkfs.btrfs").args(options).arg("--quiet").arg("--rootdir").arg(&root).arg(&image).output().expect("mkfs.btrfs is installed");
+    assert!(output.status.success(), "mkfs.btrfs {options:?}: {}", String::from_utf8_lossy(&output.stderr));
+    image
+}
+
+/// Every extent of data in `scan`: its length in bytes, and what is known of it.
+fn data(scan: &Scan) -> Vec<(u64, Data)> {
+    let extents = scan.groups.iter().flat_map(|group| &group.extents);
+    extents.filter_map(|extent| if let Content::Data(data) = extent.content { Some((u64::from(extent.length) * u64::from(scan.sector_size), data)) } else { None }).collect()
+}
+
+/// Scan an image made with `options`, and check all that the scan says. `compression` is what the
+/// options ask for.
+fn check(options: &[&str], compression: Compression) {
+    let directory = Directory::new();
+    let image = make_image(&directory.0, options);
+    let scan = scan::scan(&[image], None, Duration::from_secs(20), &|line| println!("{line}")).expect("the scan works");
+    assert_eq!(scan::count_wrong(&scan.groups, scan.sector_size), 0, "{options:?}");
+    assert!(scan.groups.iter().any(|group| group.chunk.flags.has(Flags::METADATA) && !group.extents.is_empty()));
+
+    let extents = data(&scan);
+    let facts = |data: &Data| data.file.expect("every extent's file was read");
+    let sector = u64::from(scan.sector_size);
+    let round = |bytes: usize| (bytes as u64).next_multiple_of(sector);
+    // Whether mkfs stores zeros at all, or leaves a hole, is its choice.
+    let zeros: u64 = extents.iter().map(|(_, data)| u64::from(data.zero_sectors) * sector).sum();
+    let noise: Vec<&(u64, Data)> = extents.iter().filter(|(_, data)| data.sample.is_some_and(|sample| sample.entropy > 250)).collect();
+    if compression == Compression::None {
+        assert_eq!(extents.iter().map(|extent| extent.0).sum::<u64>(), round(MIB) * 2 + round(3 * MIB) + zeros, "{options:?}");
+        assert!([0, MIB as u64].contains(&zeros), "{options:?}: {zeros}");
+        assert!(extents.iter().all(|(_, data)| data.sample.is_some() && facts(data).form == Form::Written(Compression::None)));
+    } else {
+        let compressed: Vec<_> = extents.iter().filter(|(_, data)| facts(data).form == Form::Written(compression)).collect();
+        let originals: u64 = compressed.iter().map(|(_, data)| u64::from(facts(data).ram_sectors) * sector).sum();
+        assert!(originals >= 3 * MIB as u64, "{options:?}: {originals}");
+        assert!(compressed.iter().map(|extent| extent.0).sum::<u64>() * 2 < originals, "{options:?}");
+        assert!(compressed.iter().all(|(_, data)| data.sample.is_none()));
+    }
+    assert_eq!(noise.iter().map(|extent| extent.0).sum::<u64>(), 2 * MIB as u64, "{options:?}");
+    let copies: u64 = noise.iter().filter(|(_, data)| data.is_copy).map(|extent| extent.0).sum();
+    assert_eq!(copies, MIB as u64, "{options:?}");
+    assert!(extents.iter().all(|(_, data)| data.checksums == Checksums::All && facts(data).dead_sectors == Some(0)), "{options:?}");
+
+    let file = directory.0.join("1.scan");
+    store::write(&scan, &file).expect("the scan can be written");
+    assert!(store::read(&file).expect("the scan can be read") == scan);
+}
+
+#[test]
+fn images_with_each_type_of_checksum() {
+    for checksum in ["crc32c", "xxhash", "sha256", "blake2"] {
+        check(&["--csum", checksum], Compression::None);
+    }
+}
+
+#[test]
+fn images_with_other_sizes_of_nodes_and_sectors() {
+    for (node, sector) in [("4k", "4k"), ("64k", "4k"), ("16k", "16k"), ("64k", "64k")] {
+        check(&["--nodesize", node, "--sectorsize", sector], Compression::None);
+    }
+}
+
+#[test]
+fn images_with_compression() {
+    for (name, compression) in [("zlib", Compression::Zlib), ("lzo", Compression::Lzo), ("zstd", Compression::Zstd)] {
+        check(&["--compress", name], compression);
+    }
+}
+
+#[test]
+fn images_without_the_newer_trees() {
+    check(&["--features", "^free-space-tree,^block-group-tree"], Compression::None);
+    check(&["--features", "^free-space-tree"], Compression::None);
+    check(&["--features", "^block-group-tree"], Compression::None);
+}
+
+#[test]
+fn a_filesystem_that_is_too_new_is_refused() {
+    let directory = Directory::new();
+    let path = make_image(&directory.0, &[]);
+    let image = std::fs::File::options().read(true).write(true).open(&path).expect("the image can be opened");
+    for start in &SUPERBLOCKS[..2] {
+        let mut superblock = [0; 4096];
+        image.read_exact_at(&mut superblock, *start).expect("the image can be read");
+        // The RAID stripe tree is bit 14 of the features that a reader has to know.
+        superblock[0xbc + 1] |= 1 << 6;
+        let checksum = crc32c(&superblock[32..]).to_le_bytes();
+        superblock[..4].copy_from_slice(&checksum);
+        image.write_all_at(&superblock, *start).expect("the image can be written");
+    }
+    let error = scan::scan(&[path], None, Duration::from_secs(5), &|_| ()).err().expect("the scan fails");
+    assert!(error.contains("0x4000"), "{error}");
+}

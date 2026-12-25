@@ -1,0 +1,20 @@
+[package]
+name = "btrview"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "A map of a btrfs filesystem in the terminal, and of what it was in earlier scans"
+license = "CC0-1.0"
+publish = false
+
+[dependencies]
+libc = "0.2.191"
+zstd = { version = "0.13", default-features = false }
+
+[profile.dev]
+# The btrees of a large filesystem take minutes to decode otherwise.
+opt-level = 1
+
+[profile.release]
+lto = true
+codegen-units = 1
