@@ -9,7 +9,7 @@ use crate::model::{Anatomy, Checksums, Content, Data, Extent, FileFacts, Form, G
 use crate::parallel;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -476,6 +476,12 @@ pub fn read_outline(path: &Path) -> Result<Scan, String> {
     Ok(scan)
 }
 
+/// Fails if a scan can't be written to `path` without destroying what is there: a device, or a file that isn't a scan.
+pub fn check_output(path: &Path) -> Result<(), String> {
+    let is_in_the_way = std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir() || metadata.file_type().is_block_device() || metadata.len() > 0 && !is_scan(path));
+    if is_in_the_way { Err(format!("{} is there already, and isn't a scan", path.display())) } else { Ok(()) }
+}
+
 /// Write `scan` to the file `path`, which only its owner can read. A reader never sees a part of it, unless `path` is
 /// something else than a file, such as a pipe.
 pub fn write(scan: &Scan, path: &Path) -> Result<(), String> {
@@ -601,6 +607,21 @@ pub mod tests {
         assert_eq!(read_outline(&path), Ok(scan));
         std::fs::write(&path, &file[..OUTLINE + outline.len() - 1]).expect("the file can be written");
         assert!(read_outline(&path).is_err_and(|error| error.ends_with("it is cut short")));
+    }
+
+    #[test]
+    fn a_scan_only_replaces_a_scan() {
+        let directory = Directory::new();
+        let path = directory.0.join("1.scan");
+        assert_eq!(check_output(&path), Ok(()));
+        std::fs::write(&path, "").expect("the file can be written");
+        assert_eq!(check_output(&path), Ok(()));
+        std::fs::write(&path, "an image").expect("the file can be written");
+        assert!(check_output(&path).is_err());
+        write(&example(), &path).expect("the scan can be written");
+        assert_eq!(check_output(&path), Ok(()));
+        assert!(check_output(&directory.0).is_err());
+        assert_eq!(check_output(Path::new("/dev/null")), Ok(()));
     }
 
     #[test]

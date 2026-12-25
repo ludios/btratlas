@@ -93,6 +93,9 @@ fn scans_of(fsid: format::Uuid) -> Result<PathBuf, String> {
 /// Scan the filesystem that `paths` name (see USAGE) in about `limit`, and write the scan to `output`,
 /// or to where the filesystem's scans are kept.
 fn make_scan(paths: &[PathBuf], limit: Duration, output: Option<&Path>) -> Result<(), String> {
+    if let Some(output) = output {
+        store::check_output(output)?;
+    }
     let devices = disk::find_devices(paths)?;
     let directory = scans_of(disk::superblock(&devices)?.fsid);
     // A scan that can't be read, of an older version perhaps, only means that this one starts anew.

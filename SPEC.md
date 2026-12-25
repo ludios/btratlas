@@ -58,7 +58,7 @@ A scan is one file, `/var/lib/btratlas/FSID/TIME.scan`, or `~/.local/state/btrat
 
 Each file stands alone: deleting one never harms another. (Rejected: storing each chunk once under its hash, shared by the scans in which it is the same. In an hour, a third of the desktop's chunks change, so that would save about two thirds, but it needs a garbage collector, and copying a scan elsewhere is no longer copying a file.)
 
-After a scan, `btratlas scan` deletes the scans that it no longer needs: it keeps all of the last 2 days, then the first of each day for 60 days, then the first of each week. `--output` writes the scan to that file only, and deletes nothing.
+After a scan, `btratlas scan` deletes the scans that it no longer needs: it keeps all of the last 2 days, then the first of each day for 60 days, then the first of each week. `--output` writes the scan to that file only, and doesn't delete any others; it refuses to replace a device, or a file that isn't a scan.
 
 ## Commands
 
