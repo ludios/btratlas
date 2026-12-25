@@ -271,9 +271,10 @@ impl Finder {
         let subvolumes: Vec<u64> = self.roots.keys().copied().filter(|&tree| tree::has_files(tree)).collect();
         for reference in references {
             // A snapshot has the same inodes, at the same places in their files, but the extent's references only name the
-            // tree that the snapshot was made of, or a leaf that all of them share.
+            // tree that the snapshot was made of, or a leaf that all of them share. Balance also uses extents, in a tree
+            // without named files.
             let named = if let Reference::File { root, .. } = reference { Some(root) } else { None };
-            let trees = named.into_iter().chain(subvolumes.iter().copied().filter(|&tree| Some(tree) != named));
+            let trees = named.into_iter().filter(|&tree| tree::has_files(tree)).chain(subvolumes.iter().copied().filter(|&tree| Some(tree) != named));
             let places = self.places(extent, reference).unwrap_or_else(|error| {
                 failure = Some(error);
                 Vec::new()
