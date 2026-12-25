@@ -314,7 +314,11 @@ impl Place<'_> {
         self.layout.classes_at(self.scan, self.painting, self.square.0, self.square.1, |class, bytes| classes[usize::from(class)] += bytes);
         let mut found: Vec<(u64, &str)> = classes.iter().zip(&self.painting.classes).filter(|(bytes, _)| **bytes > 0).map(|(&bytes, class)| (bytes, class.name.as_str())).collect();
         found.sort_unstable_by_key(|&(bytes, _)| std::cmp::Reverse(bytes));
-        let parts: Vec<String> = found.iter().take(4).map(|&(bytes, name)| if found.len() == 1 { name.to_string() } else { format!("{} {name}", percent(bytes as f64, self.square.1 as f64)) }).collect();
+        let mut parts: Vec<String> = found.iter().take(4).map(|&(bytes, name)| if found.len() == 1 { name.to_string() } else { format!("{} {name}", percent(bytes as f64, self.square.1 as f64)) }).collect();
+        if found.len() > 4 {
+            let others = found[4..].iter().map(|&(bytes, _)| bytes).sum::<u64>();
+            parts.push(format!("{} others", percent(others as f64, self.square.1 as f64)));
+        }
         rows.extend(long_fact(width, "Square", &format!("{}: {}", length(self.square.1), parts.join(", "))));
 
         let Some((group, sector)) = self.group() else {
