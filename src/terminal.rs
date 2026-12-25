@@ -73,7 +73,7 @@ pub struct Abilities {
     pub character: Option<(usize, usize)>,
     /// How many pixels wide and high an image can be.
     pub limit: Option<(usize, usize)>,
-    /// How many colors an image can have.
+    /// How many colors an image can have, if the terminal says.
     pub colors: Option<usize>,
     /// Whether it can report the mouse in pixels.
     pub precise_mouse: bool,
@@ -82,7 +82,7 @@ pub struct Abilities {
 impl Abilities {
     /// Whether the map can have pixels, and isn't limited to characters.
     pub fn has_pixels(&self) -> bool {
-        self.sixels && self.character.is_some()
+        self.sixels && self.character.is_some() && self.colors.is_none_or(|colors| colors >= 16)
     }
 }
 
@@ -124,10 +124,11 @@ impl Decoder {
                 }
                 self.escape = Escape::Csi(text);
             }
-            (Escape::Ss3, byte) => return self.sequence(&char::from(byte).to_string()),
+            // Arrow keys and Home.
+            (Escape::Ss3, byte) if byte.is_ascii_uppercase() => return self.sequence(&char::from(byte).to_string()),
             // All of our keys are ASCII.
             (Escape::Outside, byte) if byte.is_ascii() => return Some(Input::Key(char::from(byte))),
-            (Escape::Outside | Escape::Begun, _) => {}
+            (Escape::Outside | Escape::Begun | Escape::Ss3, _) => {}
         }
         None
     }
@@ -135,9 +136,11 @@ impl Decoder {
     /// Take in `text`, an escape sequence without its ESC [. Returns the input that it is, if it is one.
     fn sequence(&mut self, text: &str) -> Option<Input> {
         let last = text.chars().last()?;
+        // The last one is what the others are for.
+        let without_last = &text[..text.len() - last.len_utf8()];
         let numbers = |text: &str| -> Option<Vec<usize>> { text.split(';').map(|number| number.parse().ok()).collect() };
-        if let Some(event) = text.strip_prefix('<') {
-            let event = numbers(&event[..event.len() - 1])?;
+        if let Some(event) = without_last.strip_prefix('<') {
+            let event = numbers(event)?;
             let &[buttons, x, y] = &event[..] else {
                 return None;
             };
@@ -158,8 +161,7 @@ impl Decoder {
                 None => Input::Mouse(button, x + 0.5, y + 0.5),
             });
         }
-        if let Some(answer) = text.strip_prefix('?') {
-            let answer = &answer[..answer.len() - 1];
+        if let Some(answer) = without_last.strip_prefix('?') {
             if last == 'c' {
                 // The first is the kind of terminal, and 4 among the others is for sixels.
                 self.abilities.sixels = answer.split(';').skip(1).any(|attribute| attribute == "4");
@@ -168,7 +170,8 @@ impl Decoder {
                 self.abilities.precise_mouse = answer == "1016;1$" || answer == "1016;2$";
             } else if last == 'S' {
                 match numbers(answer)?[..] {
-                    [1, 0, colors] => self.abilities.colors = Some(colors).filter(|&colors| colors >= 16),
+                    // With fewer than 16, the map's colors can't be told apart.
+                    [1, 0, colors] => self.abilities.colors = Some(colors),
                     // Some terminals may answer 0 for no limit.
                     [2, 0, width, height] => self.abilities.limit = (width.min(height) >= 100).then_some((width, height)),
                     _ => {}
@@ -186,7 +189,7 @@ impl Decoder {
             ("5~" | "5", '~') => Special::PageUp,
             ("6~" | "6", '~') => Special::PageDown,
             ("6", 't') => {
-                if let [6, height, width] = numbers(&text[..text.len() - 1])?[..] {
+                if let [6, height, width] = numbers(without_last)?[..] {
                     // A line has room for a band of sixels, and no font is larger than this.
                     self.abilities.character = ((sixel::BAND..=1000).contains(&height) && (1..=1000).contains(&width)).then_some((width, height));
                 }
@@ -217,7 +220,7 @@ impl Terminal {
         let settings = SETTINGS.get_or_init(|| settings);
         let explain = |error: io::Error| format!("can't use the terminal: {error}");
         let input = File::from(io::stdin().as_fd().try_clone_to_owned().map_err(explain)?);
-        for (signal, handler) in [(libc::SIGWINCH, on_redraw as extern "C" fn(libc::c_int)), (libc::SIGCONT, on_redraw), (libc::SIGTERM, on_stop), (libc::SIGHUP, on_stop)] {
+        for (signal, handler) in [(libc::SIGWINCH, on_redraw as extern "C" fn(libc::c_int)), (libc::SIGCONT, on_redraw), (libc::SIGINT, on_stop), (libc::SIGTERM, on_stop), (libc::SIGHUP, on_stop)] {
             let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
             action.sa_sigaction = handler as usize;
             let status = unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) };
@@ -231,6 +234,8 @@ impl Terminal {
         }));
         let mut quiet = *settings;
         quiet.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG);
+        // Ctrl-S doesn't stop the output.
+        quiet.c_iflag &= !libc::IXON;
         // A read gives each key as soon as it is pressed.
         quiet.c_cc[libc::VMIN] = 1;
         quiet.c_cc[libc::VTIME] = 0;
@@ -342,6 +347,19 @@ mod tests {
         let inputs = decode(&mut decoder, "q\x1b[A\x1bOB<\x1b[1;5C\x1b[D\x1b[H\x1b[1~\x1b[5~\x1b[6~\x1b[200~\u{e9}+");
         let special = Input::Special;
         assert_eq!(inputs, [Input::Key('q'), special(Special::Up), special(Special::Down), Input::Key('<'), special(Special::Right), special(Special::Left), special(Special::Home), special(Special::Home), special(Special::PageUp), special(Special::PageDown), Input::Key('+')]);
+    }
+
+    #[test]
+    fn no_bytes_make_the_decoder_panic() {
+        let mut decoder = Decoder::default();
+        assert_eq!(decode(&mut decoder, "\x1bO<\x1bO?\x1b[<\u{e9}M\x1b[?c\x1b[t"), []);
+        // Each byte that means something in a sequence, in every order.
+        let bytes = b"\x1b[O<?;1066tcySMmA~\xc3\xa9";
+        let mut random = 1u32;
+        for _ in 0..100_000 {
+            random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+            decoder.take(bytes[(random >> 16) as usize % bytes.len()]);
+        }
     }
 
     #[test]

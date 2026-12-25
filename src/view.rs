@@ -1024,7 +1024,7 @@ mod tests {
             for step in 0..240 {
                 // Each is there for a while, and then another.
                 let (size, character) = terminals[if step < 120 { first } else { (first + step / 5) % terminals.len() }];
-                let abilities = Abilities { sixels: true, character, limit: Some((1000, 1000)), colors: Some(16), precise_mouse: true };
+                let abilities = Abilities { sixels: true, character, limit: Some((400, 400)), colors: Some(16), precise_mouse: true };
                 let screen = view.draw(size, abilities, scan.time + 100).expect("the scans can be read");
                 check(&screen, size);
                 let area = view.area(size, abilities);
