@@ -245,6 +245,18 @@ pub fn balance(scan: &Scan, usage: u32, width: usize) -> Vec<Row> {
     rows
 }
 
+/// The extent of `group` that has the sector `sector`.
+pub fn extent_at(group: &Group, sector: u32) -> Option<&Extent> {
+    let extent = &group.extents[group.extents.partition_point(|extent| extent.start <= sector).checked_sub(1)?];
+    (sector < extent.start + extent.length).then_some(extent)
+}
+
+/// `extent` of `group`, in `scan`, if it is one of data.
+pub fn data_extent(scan: &Scan, group: &Group, extent: &Extent) -> Option<DataExtent> {
+    let size = u64::from(scan.sector_size);
+    matches!(extent.content, Content::Data(_)).then(|| DataExtent { address: group.start + u64::from(extent.start) * size, length: u64::from(extent.length) * size, generation: extent.generation })
+}
+
 /// What is under a place of the map.
 pub struct Place<'a> {
     pub scan: &'a Scan,
@@ -436,18 +448,6 @@ impl Place<'_> {
         rows.extend(rest.iter().filter(|(bytes, _)| *bytes > 0).map(|(bytes, text)| row(DIM, *bytes, text)));
         rows
     }
-}
-
-/// `extent` of `group`, in `scan`, if it is one of data.
-pub fn data_extent(scan: &Scan, group: &Group, extent: &Extent) -> Option<DataExtent> {
-    let size = u64::from(scan.sector_size);
-    matches!(extent.content, Content::Data(_)).then(|| DataExtent { address: group.start + u64::from(extent.start) * size, length: u64::from(extent.length) * size, generation: extent.generation })
-}
-
-/// The extent of `group` that has the sector `sector`.
-pub fn extent_at(group: &Group, sector: u32) -> Option<&Extent> {
-    let extent = &group.extents[group.extents.partition_point(|extent| extent.start <= sector).checked_sub(1)?];
-    (sector < extent.start + extent.length).then_some(extent)
 }
 
 /// The page about the trees of `scan`.

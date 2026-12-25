@@ -854,6 +854,44 @@ struct Drag {
     has_moved: bool,
 }
 
+/// Do what the mouse asks for on the map, or return the action that it asks for elsewhere. `drag` is where the button was
+/// pressed, `at` where the mouse is in characters and lines, and `pixel` the map's pixel there.
+fn mouse(view: &mut View, area: Area, shown: &Screen, drag: &mut Option<Drag>, button: Button, at: (f64, f64), pixel: Option<(u32, u32)>) -> Result<Option<Action>, String> {
+    let (scan, _) = view.paint()?;
+    let size = area.size();
+    let (layout, camera) = view.layout(&scan, size);
+    match (button, pixel) {
+        (Button::Press, Some(pixel)) => *drag = Some(Drag { start: pixel, last: pixel, has_moved: false }),
+        (Button::Press, None) => {
+            let column = at.0 as usize;
+            let line = at.1 as usize;
+            return Ok(shown.spots.iter().find(|(spot, columns, _)| *spot == line && columns.contains(&column)).map(|&(.., action)| action));
+        }
+        (Button::Drag, Some(pixel)) => {
+            if let Some(drag) = drag {
+                let moved = (i64::from(drag.last.0) - i64::from(pixel.0), i64::from(drag.last.1) - i64::from(pixel.1));
+                // A hand that clicks isn't quite still.
+                drag.has_moved |= drag.start.0.abs_diff(pixel.0).max(drag.start.1.abs_diff(pixel.1)) > size.0.max(size.1) / 200;
+                if drag.has_moved {
+                    let camera = layout.moved(camera, size, moved);
+                    view.camera = (camera.zoom > 0).then_some(camera);
+                    drag.last = pixel;
+                }
+            }
+        }
+        (Button::Release, _) => {
+            if let Some(Drag { start, has_moved: false, .. }) = drag.take() && let Some((address, length)) = layout.addresses_at(camera, size, start) {
+                view.select(view.best_in(&scan, &layout, address, length));
+            }
+        }
+        (Button::WheelUp | Button::WheelDown, Some(pixel)) => view.zoom(&layout, camera, size, pixel, button == Button::WheelUp),
+        (Button::WheelUp, None) => return Ok(Some(Action::Scroll(-3))),
+        (Button::WheelDown, None) => return Ok(Some(Action::Scroll(3))),
+        (Button::Drag, None) => {}
+    }
+    Ok(None)
+}
+
 /// Show `source` on the terminal until the user quits. `side` is the size of the map's pixels from the last time (see
 /// `View::side`). Returns what it was at the end.
 pub fn show(source: Source, side: Option<usize>) -> Result<Option<usize>, String> {
@@ -917,44 +955,6 @@ pub fn show(source: Source, side: Option<usize>) -> Result<Option<usize>, String
             refreshed = Instant::now();
         }
     }
-}
-
-/// Do what the mouse asks for on the map, or return the action that it asks for elsewhere. `drag` is where the button was
-/// pressed, `at` where the mouse is in characters and lines, and `pixel` the map's pixel there.
-fn mouse(view: &mut View, area: Area, shown: &Screen, drag: &mut Option<Drag>, button: Button, at: (f64, f64), pixel: Option<(u32, u32)>) -> Result<Option<Action>, String> {
-    let (scan, _) = view.paint()?;
-    let size = area.size();
-    let (layout, camera) = view.layout(&scan, size);
-    match (button, pixel) {
-        (Button::Press, Some(pixel)) => *drag = Some(Drag { start: pixel, last: pixel, has_moved: false }),
-        (Button::Press, None) => {
-            let column = at.0 as usize;
-            let line = at.1 as usize;
-            return Ok(shown.spots.iter().find(|(spot, columns, _)| *spot == line && columns.contains(&column)).map(|&(.., action)| action));
-        }
-        (Button::Drag, Some(pixel)) => {
-            if let Some(drag) = drag {
-                let moved = (i64::from(drag.last.0) - i64::from(pixel.0), i64::from(drag.last.1) - i64::from(pixel.1));
-                // A hand that clicks isn't quite still.
-                drag.has_moved |= drag.start.0.abs_diff(pixel.0).max(drag.start.1.abs_diff(pixel.1)) > size.0.max(size.1) / 200;
-                if drag.has_moved {
-                    let camera = layout.moved(camera, size, moved);
-                    view.camera = (camera.zoom > 0).then_some(camera);
-                    drag.last = pixel;
-                }
-            }
-        }
-        (Button::Release, _) => {
-            if let Some(Drag { start, has_moved: false, .. }) = drag.take() && let Some((address, length)) = layout.addresses_at(camera, size, start) {
-                view.select(view.best_in(&scan, &layout, address, length));
-            }
-        }
-        (Button::WheelUp | Button::WheelDown, Some(pixel)) => view.zoom(&layout, camera, size, pixel, button == Button::WheelUp),
-        (Button::WheelUp, None) => return Ok(Some(Action::Scroll(-3))),
-        (Button::WheelDown, None) => return Ok(Some(Action::Scroll(3))),
-        (Button::Drag, None) => {}
-    }
-    Ok(None)
 }
 
 #[cfg(test)]

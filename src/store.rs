@@ -410,6 +410,16 @@ fn encode(scan: &Scan) -> Vec<u8> {
     file
 }
 
+/// The compressed outline of the scan file that begins with `file`, and what comes after it.
+fn split_outline(file: &[u8]) -> Damaged<(&[u8], &[u8])> {
+    let (magic, rest) = file.split_at_checked(MAGIC.len()).ok_or("it is too short")?;
+    if magic != MAGIC {
+        return Err("it isn't a scan file of this version of btrview");
+    }
+    let (length, rest) = rest.split_first_chunk().ok_or("it is too short")?;
+    usize::try_from(u64::from_le_bytes(*length)).ok().and_then(|length| rest.split_at_checked(length)).ok_or("it is cut short")
+}
+
 /// Decode a whole scan file.
 fn decode(file: &[u8]) -> Damaged<Scan> {
     let (outline, mut rest) = split_outline(file)?;
@@ -424,16 +434,6 @@ fn decode(file: &[u8]) -> Damaged<Scan> {
     let results = parallel::map(groups.len(), None, || (), |_, index| decode_group(parts[index], &mut groups[index].lock().unwrap(), scan.sector_size, scan.owners.len()));
     results.into_iter().collect::<Damaged<()>>()?;
     Ok(scan)
-}
-
-/// The compressed outline of the scan file that begins with `file`, and what comes after it.
-fn split_outline(file: &[u8]) -> Damaged<(&[u8], &[u8])> {
-    let (magic, rest) = file.split_at_checked(MAGIC.len()).ok_or("it is too short")?;
-    if magic != MAGIC {
-        return Err("it isn't a scan file of this version of btrview");
-    }
-    let (length, rest) = rest.split_first_chunk().ok_or("it is too short")?;
-    usize::try_from(u64::from_le_bytes(*length)).ok().and_then(|length| rest.split_at_checked(length)).ok_or("it is cut short")
 }
 
 /// Whether `path` is a scan file, of any version of btrview.

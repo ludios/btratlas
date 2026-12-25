@@ -374,18 +374,18 @@ fn estimate_saving(scan: &Scan) -> Saving {
     Saving { sectors, saved: if sampled > 0.0 { saved / sampled_sectors * sectors } else { 0.0 }, samples: sampled as u64 }
 }
 
-/// How many chunks `btrfs balance start` picks with -dusage=`usage` (if `is_data`) or
-/// -musage=`usage`, and how many bytes are used in them.
-pub fn balance(scan: &Scan, is_data: bool, usage: u32) -> (usize, u64) {
-    let picked = scan.groups.iter().filter(|group| group.chunk.flags.has(Flags::DATA) == is_data && is_picked(group, usage));
-    picked.fold((0, 0), |(count, used), group| (count + 1, used + group.used))
-}
-
 /// Whether balance picks `group` with -dusage or -musage=`usage`, as chunk_usage_filter in Linux's
 /// fs/btrfs/volumes.c does it.
 fn is_picked(group: &Group, usage: u32) -> bool {
     let limit = if usage == 0 { 1 } else { group.chunk.length * u64::from(usage) / 100 };
     group.used < limit
+}
+
+/// How many chunks `btrfs balance start` picks with -dusage=`usage` (if `is_data`) or
+/// -musage=`usage`, and how many bytes are used in them.
+pub fn balance(scan: &Scan, is_data: bool, usage: u32) -> (usize, u64) {
+    let picked = scan.groups.iter().filter(|group| group.chunk.flags.has(Flags::DATA) == is_data && is_picked(group, usage));
+    picked.fold((0, 0), |(count, used), group| (count + 1, used + group.used))
 }
 
 /// `bytes` as people read it: 1.23 GB.
@@ -402,53 +402,6 @@ pub fn amount(bytes: u64) -> String {
     }
     let digits = if unit == "B" || value >= 99.95 { 0 } else if value >= 9.995 { 1 } else { 2 };
     format!("{value:.digits$} {unit}")
-}
-
-/// Paint `subject` with `coloring`.
-pub fn paint(coloring: Coloring, subject: Subject) -> Painting {
-    let scan = subject.scan;
-    let mut classes = Classes::new();
-    let paint = match coloring {
-        Coloring::Kind => paint_kind(scan, &mut classes),
-        Coloring::Fullness => paint_fullness(scan, subject.usage, &mut classes),
-        Coloring::FreeSpace => paint_free_space(scan, &mut classes),
-        Coloring::Size => paint_size(scan, &mut classes),
-        Coloring::Age => paint_age(scan, &mut classes),
-        Coloring::Changes => paint_changes(scan, subject.previous, &mut classes),
-        Coloring::Compression => paint_compression(scan, &mut classes),
-        Coloring::Entropy => paint_entropy(scan, &mut classes),
-        Coloring::Sharing => paint_sharing(scan, &mut classes),
-        Coloring::Waste => paint_waste(scan, &mut classes),
-        Coloring::Owner => paint_owner(scan, &mut classes),
-        Coloring::Order => paint_order(scan, &mut classes),
-    };
-    let runs = parallel::map(scan.groups.len(), None, || (), |_, index| {
-        let group = &scan.groups[index];
-        let kept: Vec<(u32, u32)> = group.chunk.kept().iter().map(|range| ((range.start / u64::from(scan.sector_size)) as u32, (range.end / u64::from(scan.sector_size)) as u32)).collect();
-        paint_kept(paint(group), &kept)
-    });
-
-    let mut totals = vec![0; classes.0.len()];
-    let mut in_chunks = 0;
-    for (group, runs) in scan.groups.iter().zip(&runs) {
-        let mut start = 0;
-        for &(end, class) in runs {
-            totals[usize::from(class)] += u64::from(end - start) * u64::from(scan.sector_size);
-            start = end;
-        }
-        let parts = group.chunk.part_length();
-        in_chunks += parts * group.chunk.stripes.len() as u64;
-        totals[usize::from(PARITY)] += parts * group.chunk.parities() as u64;
-    }
-    let devices: u64 = scan.devices.iter().map(|device| device.size).sum();
-    let overlap = |start: u64, end: u64| kept_ranges().map(|kept| kept.end.min(end).saturating_sub(kept.start.max(start))).sum::<u64>();
-    let kept: u64 = scan.devices.iter().map(|device| overlap(0, device.size)).sum();
-    let kept_in_chunks: u64 = scan.groups.iter().flat_map(|group| group.chunk.stripes.iter().map(|&(_, start)| overlap(start, start + group.chunk.part_length()))).sum();
-    totals[usize::from(SUPERBLOCK)] = kept;
-    totals[usize::from(NO_CHUNK)] = devices.saturating_sub(in_chunks + kept - kept_in_chunks);
-    let mut painting = Painting { classes: classes.0, runs, totals, summary: None };
-    painting.summary = summarize(coloring, subject, &painting);
-    painting
 }
 
 /// Give the class SUPERBLOCK to the sectors of `runs` in the ranges `kept` (each its first sector and its end), which are
@@ -784,6 +737,53 @@ fn summarize(coloring: Coloring, subject: Subject, painting: &Painting) -> Optio
         }
         _ => None,
     }
+}
+
+/// Paint `subject` with `coloring`.
+pub fn paint(coloring: Coloring, subject: Subject) -> Painting {
+    let scan = subject.scan;
+    let mut classes = Classes::new();
+    let paint = match coloring {
+        Coloring::Kind => paint_kind(scan, &mut classes),
+        Coloring::Fullness => paint_fullness(scan, subject.usage, &mut classes),
+        Coloring::FreeSpace => paint_free_space(scan, &mut classes),
+        Coloring::Size => paint_size(scan, &mut classes),
+        Coloring::Age => paint_age(scan, &mut classes),
+        Coloring::Changes => paint_changes(scan, subject.previous, &mut classes),
+        Coloring::Compression => paint_compression(scan, &mut classes),
+        Coloring::Entropy => paint_entropy(scan, &mut classes),
+        Coloring::Sharing => paint_sharing(scan, &mut classes),
+        Coloring::Waste => paint_waste(scan, &mut classes),
+        Coloring::Owner => paint_owner(scan, &mut classes),
+        Coloring::Order => paint_order(scan, &mut classes),
+    };
+    let runs = parallel::map(scan.groups.len(), None, || (), |_, index| {
+        let group = &scan.groups[index];
+        let kept: Vec<(u32, u32)> = group.chunk.kept().iter().map(|range| ((range.start / u64::from(scan.sector_size)) as u32, (range.end / u64::from(scan.sector_size)) as u32)).collect();
+        paint_kept(paint(group), &kept)
+    });
+
+    let mut totals = vec![0; classes.0.len()];
+    let mut in_chunks = 0;
+    for (group, runs) in scan.groups.iter().zip(&runs) {
+        let mut start = 0;
+        for &(end, class) in runs {
+            totals[usize::from(class)] += u64::from(end - start) * u64::from(scan.sector_size);
+            start = end;
+        }
+        let parts = group.chunk.part_length();
+        in_chunks += parts * group.chunk.stripes.len() as u64;
+        totals[usize::from(PARITY)] += parts * group.chunk.parities() as u64;
+    }
+    let devices: u64 = scan.devices.iter().map(|device| device.size).sum();
+    let overlap = |start: u64, end: u64| kept_ranges().map(|kept| kept.end.min(end).saturating_sub(kept.start.max(start))).sum::<u64>();
+    let kept: u64 = scan.devices.iter().map(|device| overlap(0, device.size)).sum();
+    let kept_in_chunks: u64 = scan.groups.iter().flat_map(|group| group.chunk.stripes.iter().map(|&(_, start)| overlap(start, start + group.chunk.part_length()))).sum();
+    totals[usize::from(SUPERBLOCK)] = kept;
+    totals[usize::from(NO_CHUNK)] = devices.saturating_sub(in_chunks + kept - kept_in_chunks);
+    let mut painting = Painting { classes: classes.0, runs, totals, summary: None };
+    painting.summary = summarize(coloring, subject, &painting);
+    painting
 }
 
 #[cfg(test)]

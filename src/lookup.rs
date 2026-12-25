@@ -46,6 +46,31 @@ pub struct Users {
 /// An item: its key and its data.
 type Item = (Key, Vec<u8>);
 
+/// `name` as text that can be shown on a terminal: bytes that aren't UTF-8 are escaped, and so are
+/// characters that could control the terminal, change the direction of the text, or not be seen.
+fn readable(name: &[u8]) -> String {
+    let mut text = String::new();
+    for chunk in name.utf8_chunks() {
+        for character in chunk.valid().chars() {
+            let is_hidden = matches!(character, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}');
+            if character.is_control() || is_hidden || character == '\\' {
+                text.extend(character.escape_default());
+            } else {
+                text.push(character);
+            }
+        }
+        for byte in chunk.invalid() {
+            text += &format!("\\x{byte:02x}");
+        }
+    }
+    text
+}
+
+/// Whether the item with the key `key` and the data `data` is a file's use of `extent`.
+fn is_user(extent: DataExtent, key: Key, data: &[u8]) -> bool {
+    key.kind == item::EXTENT_DATA && matches!(FileExtent::decode(data), Some(FileExtent::Regular(used)) if used.address == extent.address)
+}
+
 /// A filesystem in which things are looked up. As it goes on changing, and what was read is kept, it is only good for
 /// a short time.
 pub struct Finder {
@@ -255,11 +280,6 @@ impl Finder {
     }
 }
 
-/// Whether the item with the key `key` and the data `data` is a file's use of `extent`.
-fn is_user(extent: DataExtent, key: Key, data: &[u8]) -> bool {
-    key.kind == item::EXTENT_DATA && matches!(FileExtent::decode(data), Some(FileExtent::Regular(used)) if used.address == extent.address)
-}
-
 /// The files in a square of the map, as far as they were looked up.
 pub struct Files {
     /// The extents of data in the square, each with how many bytes of it are in there, in the order in which they are
@@ -331,26 +351,6 @@ impl Files {
         names.sort_unstable_by_key(|&(name, bytes)| (std::cmp::Reverse(bytes), name));
         (names, rest)
     }
-}
-
-/// `name` as text that can be shown on a terminal: bytes that aren't UTF-8 are escaped, and so are
-/// characters that could control the terminal, change the direction of the text, or not be seen.
-fn readable(name: &[u8]) -> String {
-    let mut text = String::new();
-    for chunk in name.utf8_chunks() {
-        for character in chunk.valid().chars() {
-            let is_hidden = matches!(character, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}');
-            if character.is_control() || is_hidden || character == '\\' {
-                text.extend(character.escape_default());
-            } else {
-                text.push(character);
-            }
-        }
-        for byte in chunk.invalid() {
-            text += &format!("\\x{byte:02x}");
-        }
-    }
-    text
 }
 
 #[cfg(test)]

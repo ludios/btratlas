@@ -207,6 +207,36 @@ struct Part {
     length: u64,
 }
 
+/// Call `each` with the classes of `length` bytes that begin `offset` bytes into the block group with the
+/// index `group`, each with a number of bytes.
+fn classes_in(scan: &Scan, painting: &Painting, group: usize, offset: u64, length: u64, each: &mut impl FnMut(u8, u64)) {
+    let sector = u64::from(scan.sector_size);
+    let runs = &painting.runs[group];
+    let end = offset + length;
+    let mut start = offset;
+    for &(run_end, class) in &runs[runs.partition_point(|&(run_end, _)| u64::from(run_end) * sector <= offset)..] {
+        let until = end.min(u64::from(run_end) * sector);
+        each(class, until - start);
+        start = until;
+        if start >= end {
+            return;
+        }
+    }
+    each(NOT_READ, end - start);
+}
+
+/// A part of an sRGB color as an amount of light, from 0 to 1, and back. An average of light looks like the
+/// colors do from afar; an average of the sRGB numbers is too dark.
+fn to_linear(value: u8) -> f64 {
+    let value = f64::from(value) / 255.0;
+    if value <= 0.04045 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) }
+}
+
+fn from_linear(value: f64) -> u8 {
+    let value = if value <= 0.0031308 { value * 12.92 } else { 1.055 * value.powf(1.0 / 2.4) - 0.055 };
+    (value * 255.0).round() as u8
+}
+
 /// How the addresses of a space are laid out in tiles, for a map of a given size.
 pub struct Layout {
     /// In rows, from the top left; None where a row has no more tiles.
@@ -806,36 +836,6 @@ impl Layout {
     }
 }
 
-/// Call `each` with the classes of `length` bytes that begin `offset` bytes into the block group with the
-/// index `group`, each with a number of bytes.
-fn classes_in(scan: &Scan, painting: &Painting, group: usize, offset: u64, length: u64, each: &mut impl FnMut(u8, u64)) {
-    let sector = u64::from(scan.sector_size);
-    let runs = &painting.runs[group];
-    let end = offset + length;
-    let mut start = offset;
-    for &(run_end, class) in &runs[runs.partition_point(|&(run_end, _)| u64::from(run_end) * sector <= offset)..] {
-        let until = end.min(u64::from(run_end) * sector);
-        each(class, until - start);
-        start = until;
-        if start >= end {
-            return;
-        }
-    }
-    each(NOT_READ, end - start);
-}
-
-/// A part of an sRGB color as an amount of light, from 0 to 1, and back. An average of light looks like the
-/// colors do from afar; an average of the sRGB numbers is too dark.
-fn to_linear(value: u8) -> f64 {
-    let value = f64::from(value) / 255.0;
-    if value <= 0.04045 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) }
-}
-
-fn from_linear(value: f64) -> u8 {
-    let value = if value <= 0.0031308 { value * 12.92 } else { 1.055 * value.powf(1.0 / 2.4) - 0.055 };
-    (value * 255.0).round() as u8
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1035,7 +1035,8 @@ mod tests {
         let size = (300, 200);
         let layout = Layout::new(&Frame::new([&scan]), &scan, Space::Logical, size);
         let group = &scan.groups[0];
-        let (start, end) = (group.start + (3 << 20), group.start + (9 << 20));
+        let start = group.start + (3 << 20);
+        let end = group.start + (9 << 20);
         let mut camera = layout.whole();
         for _ in 0..=layout.closest() {
             let is_in = |(x, y): (u32, u32)| matches!(layout.addresses_at(camera, size, (x, y)), Some((Address::Logical(address), length)) if address < end && address + length > start);
