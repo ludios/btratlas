@@ -1,0 +1,140 @@
+# btrview
+
+btrview shows a whole btrfs filesystem as a map in the terminal: which places on the disk hold metadata, data or nothing, and what the data there is like. It keeps its scans, so that `<` and `>` step through what the filesystem was like before.
+
+This is the design. README.md will be the documentation for users.
+
+## Goals
+
+- A scan is fast: it takes seconds, and reads a small part of the metadata and hardly any data.
+- The map teaches how btrfs works: chunks, trees, copy on write, shared extents.
+- The map shows things about a real filesystem that no other tool shows.
+- Scans are kept, and going from one to the next keeps the place on the map.
+
+Decided by the user on 2026-12-25: the map is in the terminal, with a mouse, and not in a browser; scans never hold file names or paths.
+
+## Words
+
+btrfs's own: a *chunk* is a range of logical addresses, usually 1 GiB, that btrfs placed on one or more devices. A chunk and its *block group* are the same range: the chunk says where it is on the devices, and the block group how much of it is used. An *extent* is a range within a chunk that was allocated at once: a piece of a file's data, or one block of a btree. A *generation* is the number of the transaction that wrote something.
+
+btrview's own: a *square* is the smallest thing on the map. A *tile* is a larger square made of them, which usually has one chunk.
+
+## What a scan reads
+
+btrview reads the btrees straight from the devices, around the page cache, instead of asking the kernel through ioctls. That works on a mounted filesystem, on one that isn't mounted, and on an image file. Measured on a desktop's busy NVMe SSD with dm-crypt (1.9 TB, 685 GB of data in 8.7 million extents, 33 million files):
+
+| What | Tells | Size | Time |
+|---|---|---|---|
+| Superblock, chunk tree, root tree | where chunks are on the devices; the trees | 0.2 MB | 4 ms |
+| Every block of every tree that isn't a leaf | each leaf's place, tree, generation and first key; how many snapshots share it | 0.1 GB | 0.3 s |
+| Block group tree, free space tree | how much of each chunk is used, and exactly which parts are free | 4 MB | 3 ms |
+| Extent tree | every extent: its place, length, generation and references | 1.4 GB | 0.9 s |
+| Checksum tree | data without checksums, sectors that are all zeros, extents with the same contents | 0.8 GB | 0.5 s |
+| Leaves of files' trees that refer to data | how each extent is compressed, and the parts of it that no file uses any more | 9.8 GB | 5 s |
+| 2000 leaves at random | which types of items the metadata consists of | 32 MB | 20 ms |
+| 16 KiB of extents that aren't compressed | entropy, and how much zstd would save | as time allows | 37,000 a second at best |
+
+The first three rows are always read whole. The others are read in this order, each in random order, until its share of the time limit (`--seconds`, 5 by default) is over, so what was read is a fair sample. What wasn't reached is shown as unknown, never as zero.
+
+**Reading a filesystem that changes.** btrfs never overwrites a block that the last superblock leads to; it reuses a freed block only after a later superblock was written. Each pointer in a tree has the generation of the block that it points to. btrview compares it, the block's address, level, UUID and (for CRC-32C) checksum, so it never takes a reused block for the one that was there. If that happens to a block of the first three rows, the scan starts again from the new superblock, up to 5 times. If it happens to a leaf of the others, what the leaf would have told is unknown.
+
+**Taking over from the last scan.** Data is only ever written to new extents, so an extent with the same address, length and generation as in the last scan has the same contents. The scan takes over how such an extent is compressed and what its sample showed, and spends its time on what is unknown. So later scans know more: on the desktop above, all compression was known after two scans of 5 s. Two things can change under an extent: which parts of it files use, so that is only taken over if the leaf that refers to it hasn't been written since; and data without checksums, which is written in place, so its sample isn't taken over.
+
+**Refused**, with an error that says why: zoned filesystems, and those with the extent tree v2, the RAID stripe tree, the remap tree, or any feature that btrview doesn't know; and those that `btrfstune` is converting.
+
+## Scan files
+
+A scan is one file, `/var/lib/btrview/FSID/TIME.scan`, readable by root only. It has every extent and every free range, not a summary of them, so an old scan can be zoomed like a new one. The numbers are in columns, each compressed with zstd. The file begins with an outline (devices, chunks with how much of each is used, trees), which can be read alone; the extents of each chunk follow. For the desktop above that is about 20 MB per scan.
+
+Each file stands alone: deleting one never harms another. (Rejected: storing each chunk once under its hash, shared by the scans in which it is the same. In an hour, a third of the desktop's chunks change, so that saves two thirds, but it needs a garbage collector, and copying a scan elsewhere is no longer copying a file.)
+
+After a scan, `btrview scan` deletes the scans that it no longer needs: it keeps all of the last 2 days, then the first of each day for 60 days, then the first of each week.
+
+## Commands
+
+	btrview scan [--seconds N] [--output FILE] [PATH...]
+	btrview [PATH...]
+
+PATH is a directory on a mounted btrfs filesystem (`/` by default), or a device, or all devices or image files of a filesystem that isn't mounted. `btrview` opens the viewer on the filesystem's scans; it makes one first if there are none. PATH can also be `.scan` files, for a look at scans from another machine.
+
+`docs/btrview.service` and `docs/btrview.timer` scan once an hour.
+
+## The map
+
+The map has one of two address spaces, and `v` switches:
+
+- **Devices**: each device from its first byte to its last, one after the other. A chunk with the profile DUP or RAID1 is there twice.
+- **Logical**: the chunks in the order of their logical addresses, each once. btrfs never reuses a logical address, so that is the order in which they were allocated.
+
+The space is cut into tiles, which fill the map in rows. A tile is 1 GiB on most filesystems. On devices, the tiles begin where most chunks do, so nearly every chunk has a tile of its own (on the desktop above, 684 of 733). In the logical space, each chunk begins a new tile.
+
+Inside a tile, the addresses follow a Hilbert curve: it goes through all squares of the tile without a jump, so extents that are neighbors on the disk are neighbors on the map. It has another property that makes zooming work: with twice the squares in each direction, each square is replaced by four that have the same addresses. So zooming in enlarges the picture and adds detail, and nothing moves elsewhere. The closest zoom has a square for each sector of 4 KiB.
+
+(Rejected: rows of addresses, as `dimmscrub watch` has. Astra and Neon both preferred them, at least for a map that is zoomed in, because one can read addresses and lengths off them. But there, each zoom puts every address elsewhere on the screen, and one chunk of a large disk is a line one pixel high. The panel tells addresses and lengths.)
+
+A square has the average color of its sectors. So one rule covers every zoom: a zoomed-out map is a blurred zoomed-in one.
+
+The map is drawn with sixels where the terminal has them (`p` changes the size of the squares), and otherwise with half blocks: two squares to a character.
+
+## Colorings
+
+A coloring puts each sector in one of about ten classes. The legend beside the map lists the classes, with how many bytes each has, so it is also a histogram.
+
+| Key | Coloring | Classes |
+|---|---|---|
+| `1` | Kind | data, data without checksums, preallocated, metadata by tree, system; free space in chunks, space in no chunk, superblocks, parity |
+| `2` | Fullness | the chunk's fullness, in tenths; and the chunks that `btrfs balance start -dusage=N -musage=N` would pick, where `[` and `]` change N. Beside it, for each N, how many chunks that is and how many bytes they hold, which a balance would have to write again |
+| `3` | Free space | free ranges by length: many short ones mean that a chunk can only take small extents. Also small extents between two free ranges that would be a long one without them |
+| `4` | Extent size | by length, with limits at 128 KiB and 8 MiB, where btrfs's size classes for block groups have them |
+| `5` | Age | by the time since the extent was written |
+| `6` | Changes | since the previous scan: written where space was free, written where another extent was, freed, used from more places than before or from fewer, unchanged |
+| `7` | Compression | the compressed size as a share of the original; and for what isn't compressed, how much zstd would save |
+| `8` | Entropy | bits per byte of the samples |
+| `9` | Sharing | how many files, snapshots and reflinks use the extent |
+| `0` | Waste | copies of another extent, parts of extents that no file uses any more, sectors of zeros |
+| `o` | Owner | the subvolume or tree |
+| `t` | Tree order | metadata by its place in its tree: smooth where neighbors in the tree are neighbors on the disk, and noise where reading the tree in order means seeking |
+
+The panel says "about" with a time that comes from a generation. A generation becomes a time through the inodes in the leaves that were read: each has the generation and the time at which it was created.
+
+## Pointing at things
+
+A click selects the place under the mouse. The panel beside the map shows which classes the square's sectors have, as its color is only their average; its device and logical address; its chunk (profile, fullness, number of extents, longest free range); and its extent: length, age, references, compression, samples, dead parts, tree and level. Other copies of the place (DUP, RAID1) are marked on the map too.
+
+If the filesystem is there, and btrview runs as root, the panel also names the files that use the extent. This is looked up in the trees when the place is selected. For an old scan, btrview first checks that the extent is still the same, by its length and generation, and otherwise says that it is gone. Control characters in names are escaped.
+
+The wheel zooms at the mouse, `+` and `-` at the selection, dragging and the arrow keys move the map, and `Home` shows all of it. Everything that the mouse does has a key.
+
+## Scans over time
+
+`<` and `>` go to the previous and the next scan. The part of the map that is shown, the selection and the coloring stay the same. A line above the map has a column for each scan, as high as the filesystem was full; a click on it goes there.
+
+In the logical space, chunks that only other scans have keep an empty tile, so that the other tiles don't move.
+
+## Other pages
+
+- `i`: the trees: size, levels, how full their leaves are, how often the next leaf in key order is close on the disk, and which items they consist of.
+- `?`: for the coloring that is shown, what it means and what btrfs does there; and the keys.
+
+## Tests
+
+- Unit tests for the on-disk format, the Hilbert curve, the scan file and the colorings.
+- Tests on images that `mkfs.btrfs --rootdir` makes, without root: with each checksum type, node size and compression.
+- `tests/loop`, as root on a machine for testing: makes filesystems on loop devices with every RAID profile, snapshots, reflinks, overwrites and deletions, and compares the scan with what `btrfs`, `compsize` and `filefrag` say.
+- In every scan, extents plus free space must fill each chunk exactly, and the extents must add up to the kernel's count of its used bytes.
+
+## Not planned
+
+- A per-block map of what was discarded: btrfs doesn't store it.
+- Changing anything on the filesystem, such as starting a balance.
+- Saying how much space a balance would free: that depends on where the kernel puts what it moves.
+
+## Ideas for later
+
+From Astra 6.3 and Gemini 4 Neon, who were asked for ideas on 2026-12-25 (their other ideas are above):
+
+- Which space only a chosen set of snapshots holds on to: the blocks of trees that no other root reaches, and the extents that only leaves among them refer to.
+- How often each place changed its occupant over all scans, and the first scan in which each extent was seen.
+- The kernel's counters in `/sys/fs/btrfs`, stored with each scan: queued discards, automatic reclaim, reservations.
+- The log trees, which have what was synced since the last transaction.
+- How scattered each file is: the jumps between the extents of one file.
