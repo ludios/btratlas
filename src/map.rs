@@ -4,7 +4,7 @@ use crate::coloring::{Color, NO_CHUNK, NOT_READ, PARITY, Painting, SUPERBLOCK};
 use crate::format::{STRIPE, kept_ranges};
 use crate::model::Scan;
 use crate::parallel;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 
 /// Which addresses the map is of.
@@ -120,8 +120,9 @@ impl Frame {
         // The length of the longest chunk that begins at each address.
         let mut chunks = BTreeMap::new();
         let mut sizes = BTreeMap::new();
-        // How many bytes of chunks begin at each address of each device.
-        let mut starts: BTreeMap<(u64, u64), u64> = BTreeMap::new();
+        // For each address of each device where parts of chunks begin: how long the longest is, and how many bytes they
+        // have in all scans.
+        let mut parts: BTreeMap<(u64, u64), (u64, u64)> = BTreeMap::new();
         let mut sector_size = 4096;
         for scan in scans {
             sector_size = u64::from(scan.sector_size);
@@ -133,14 +134,16 @@ impl Frame {
                 let length: &mut u64 = chunks.entry(group.start).or_default();
                 *length = group.chunk.length.max(*length);
                 for &stripe in &group.chunk.stripes {
-                    *starts.entry(stripe).or_default() += group.chunk.part_length();
+                    let (longest, sum) = parts.entry(stripe).or_default();
+                    *longest = group.chunk.part_length().max(*longest);
+                    *sum += group.chunk.part_length();
                 }
             }
         }
-        let part_length = tile_size(typical(starts.values().copied().collect()), sector_size);
+        let part_length = tile_size(typical(parts.values().map(|&(longest, _)| longest).collect()), sector_size);
         let devices = sizes.into_iter().map(|(id, size)| {
             let mut origins: BTreeMap<u64, u64> = BTreeMap::new();
-            for (&(_, start), bytes) in starts.range((id, 0)..=(id, u64::MAX)) {
+            for (&(_, start), (_, bytes)) in parts.range((id, 0)..=(id, u64::MAX)) {
                 *origins.entry(start % part_length).or_default() += bytes;
             }
             let origin = origins.into_iter().max_by_key(|&(_, bytes)| bytes).map_or(0, |(start, _)| start);
@@ -268,14 +271,14 @@ impl Layout {
         let mut tile_size = if space == Space::Devices { frame.part_length } else { frame.chunk_length };
         let bytes: u64 = frame.devices.iter().map(|device| device.size).sum();
         // As many tiles as there are pixels don't fit in any case.
-        while space == Space::Devices && bytes / tile_size > u64::from(size.0) * u64::from(size.1) && tile_size < 1 << 60 {
+        while space == Space::Devices && bytes / tile_size > u64::from(size.0) * u64::from(size.1) {
             tile_size *= 4;
         }
         loop {
             let tiles = frame.tiles(space, tile_size);
             let (columns, side) = fit(&tiles.iter().map(Vec::len).collect::<Vec<_>>(), size);
-            if side == 0 && space == Space::Devices && tile_size < 1 << 60 {
-                // There are more tiles than pixels.
+            if side == 0 && space == Space::Devices && tile_size < bytes {
+                // There are more tiles than pixels, but perhaps not if each device has fewer.
                 tile_size *= 4;
                 continue;
             }
@@ -746,14 +749,20 @@ impl Layout {
         pixels.concat()
     }
 
-    /// The pixels of a picture of `size` that show the `length` addresses from `address` and have a neighbor that doesn't:
-    /// first those, and then the ones that would be next if they were taken away.
+    /// The pixels of a picture of `size` that show the `length` addresses from `address` and have a neighbor that doesn't,
+    /// and the ones that would be next if they were taken away. Either are left out if nothing would remain inside of
+    /// them.
     pub fn outline(&self, camera: Camera, size: Size, address: Address, length: u64) -> [Vec<(u32, u32)>; 2] {
+        // How many pixels around the picture count too, so that its own edge isn't taken for one of the addresses'.
+        const MARGIN: i64 = 2;
         let square_size = self.square_size(camera.zoom);
         let squares = self.squares(camera.zoom);
         let (left, top) = self.origin(camera, size);
         let outer = i64::from(self.outer_side(camera.zoom));
-        let mut covered: HashSet<(i64, i64)> = HashSet::new();
+        let width = i64::from(size.0) + 2 * MARGIN;
+        let height = i64::from(size.1) + 2 * MARGIN;
+        // For each pixel of the picture and its margin, whether it shows the addresses.
+        let mut covered = vec![false; (width * height) as usize];
         let mut done = 0;
         while done < length {
             // A range can go on in the next tile.
@@ -766,19 +775,28 @@ impl Layout {
                 for square in offset / square_size..=(end - 1) / square_size {
                     let (x, y) = hilbert(square, squares);
                     let columns = self.pixels_along(x, camera.zoom);
-                    covered.extend(self.pixels_along(y, camera.zoom).flat_map(|y| columns.clone().map(move |x| (corner.0 + x, corner.1 + y))));
+                    let rows = self.pixels_along(y, camera.zoom);
+                    let first = (corner.0 + columns.start + MARGIN).clamp(0, width);
+                    let end = (corner.0 + columns.end + MARGIN).clamp(0, width);
+                    for row in (corner.1 + rows.start + MARGIN).max(0)..(corner.1 + rows.end + MARGIN).min(height) {
+                        covered[(row * width + first) as usize..(row * width + end) as usize].fill(true);
+                    }
                 }
             }
             done += end - offset;
         }
-        let is_shown = |&(x, y): &(i64, i64)| (0..i64::from(size.0)).contains(&x) && (0..i64::from(size.1)).contains(&y);
         [(); 2].map(|()| {
-            let is_edge = |&(x, y): &(i64, i64)| [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)].iter().any(|neighbor| !covered.contains(neighbor));
-            let edge: Vec<(i64, i64)> = covered.iter().copied().filter(is_edge).collect();
-            edge.iter().for_each(|pixel| {
-                covered.remove(pixel);
-            });
-            edge.into_iter().filter(is_shown).map(|(x, y)| (x as u32, y as u32)).collect()
+            let is_covered = |x: i64, y: i64| (0..width).contains(&x) && (0..height).contains(&y) && covered[(y * width + x) as usize];
+            let is_edge = |&(x, y): &(i64, i64)| is_covered(x, y) && [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)].iter().any(|&(x, y)| !is_covered(x, y));
+            let mut edge: Vec<(i64, i64)> = (0..height).flat_map(|y| (0..width).map(move |x| (x, y))).filter(is_edge).collect();
+            for &(x, y) in &edge {
+                covered[(y * width + x) as usize] = false;
+            }
+            if !covered.contains(&true) {
+                edge.clear();
+            }
+            let shown = edge.into_iter().map(|(x, y)| (x - MARGIN, y - MARGIN)).filter(|&(x, y)| (0..i64::from(size.0)).contains(&x) && (0..i64::from(size.1)).contains(&y));
+            shown.map(|(x, y)| (x as u32, y as u32)).collect()
         })
     }
 }
@@ -1004,6 +1022,45 @@ mod tests {
             }
             camera = layout.zoomed(camera, size, (150, 100), true);
         }
+    }
+
+    #[test]
+    fn an_outline_is_around_its_addresses() {
+        let scan = example(1 << 3, 3);
+        let size = (300, 200);
+        let layout = Layout::new(&Frame::new([&scan]), &scan, Space::Logical, size);
+        let group = &scan.groups[0];
+        let (start, end) = (group.start + (3 << 20), group.start + (9 << 20));
+        let mut camera = layout.whole();
+        for _ in 0..=layout.closest() {
+            let is_in = |(x, y): (u32, u32)| matches!(layout.addresses_at(camera, size, (x, y)), Some((Address::Logical(address), length)) if address < end && address + length > start);
+            let begun = std::time::Instant::now();
+            let [edge, inside] = layout.outline(camera, size, Address::Logical(start), end - start);
+            assert!(begun.elapsed().as_millis() < 1000);
+            assert!(edge.iter().chain(&inside).all(|&pixel| is_in(pixel)));
+            // Every pixel with a neighbor that shows other addresses.
+            let is_edge = |(x, y): (u32, u32)| is_in((x, y)) && [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)].into_iter().any(|(x, y)| x < size.0 && y < size.1 && !is_in((x, y)));
+            let expected = (0..size.1).flat_map(|y| (0..size.0).map(move |x| (x, y))).filter(|&pixel| is_edge(pixel)).count();
+            assert!(edge.is_empty() || edge.len() >= expected, "zoom {}: {} {expected}", camera.zoom, edge.len());
+            assert!(!edge.is_empty() || expected < 20);
+            camera = layout.zoomed(camera, size, (150, 100), true);
+        }
+    }
+
+    #[test]
+    fn tiles_stay_as_they_are_when_scans_are_added() {
+        let scan = example(1 << 3, 3);
+        let layout = |scans: usize| Layout::new(&Frame::new(vec![&scan; scans]), &scan, Space::Devices, (300, 200));
+        assert_eq!(layout(1).tile_size, layout(50).tile_size);
+    }
+
+    #[test]
+    fn a_map_can_have_fewer_rows_than_devices() {
+        let scan = example(1 << 3, 3);
+        let layout = Layout::new(&Frame::new([&scan]), &scan, Space::Devices, (40, 1));
+        assert!(layout.tile_size < 1 << 40);
+        let painting = paint(Coloring::Kind, Subject { scan: &scan, previous: None, usage: 50 });
+        assert_eq!(layout.draw(&scan, &painting, layout.whole(), (40, 1), [1, 2, 3]).len(), 40);
     }
 
     #[test]

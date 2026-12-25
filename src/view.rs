@@ -400,9 +400,7 @@ impl View {
         if let Some(place) = self.place(scan, painting, layout, camera) {
             if let Some((address, length)) = place.extent() {
                 let [edge, inside] = layout.outline(camera, size, address, length);
-                // If there is nothing inside, the outline would hide the extent.
-                let is_large = !inside.is_empty();
-                for ((x, y), color) in edge.into_iter().map(|pixel| (pixel, SELECTED)).chain(inside.into_iter().map(|pixel| (pixel, NOWHERE))).filter(|_| is_large) {
+                for ((x, y), color) in edge.into_iter().map(|pixel| (pixel, SELECTED)).chain(inside.into_iter().map(|pixel| (pixel, NOWHERE))) {
                     pixels[y as usize * size.0 as usize + x as usize] = color;
                 }
             }
