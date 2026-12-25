@@ -120,6 +120,7 @@ fn check(options: &[&str], compression: Compression) {
     files.start(vec![image], scan.fsid);
     while !files.is_done() {
         files.receive();
+        std::thread::sleep(Duration::from_millis(1));
     }
     let (names, rest) = files.by_name();
     let length_of = |file: &str| names.iter().find(|(name, _)| *name == file).map(|&(_, bytes)| bytes);
@@ -138,6 +139,7 @@ fn a_lookup_ends_if_the_filesystem_is_gone() {
     files.start(vec!["/nonexistent".into()], Uuid::default());
     while !files.is_done() {
         files.receive();
+        std::thread::sleep(Duration::from_millis(1));
     }
     assert!(matches!(files.of(extents[2].0), Some(Err(_))));
     assert_eq!(files.by_name(), (Vec::new(), Rest { failed: 3 * 4096, ..Rest::default() }));

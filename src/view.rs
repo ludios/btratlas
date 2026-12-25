@@ -28,9 +28,9 @@ const SELECTED: Color = [255, 255, 255];
 const COPY: Color = [255, 230, 0];
 /// How many milliseconds after the last input files are looked up, and how long to wait for the first that are found, and
 /// for more. In tmux, showing them makes the whole image be drawn again.
-const PAUSE: i32 = 200;
-const FIRST_FILES: i32 = 50;
-const MORE_FILES: i32 = 500;
+const PAUSE: u64 = 200;
+const FIRST_FILES: u64 = 50;
+const MORE_FILES: u64 = 500;
 /// How often the viewer looks for new scans, in seconds.
 const REFRESH: u64 = 10;
 
@@ -761,6 +761,8 @@ impl View {
     /// filesystem to be there; and as names aren't in the scans, only the newest scan has them.
     fn unknown_files(&mut self, area: Area) -> Result<Option<&mut Files>, String> {
         let Some(selected) = self.selected.filter(|_| self.devices.is_some() && self.page == Page::Map && self.current == self.entries.len() - 1) else {
+            // That stops a lookup that is still going on.
+            self.files.take_if(|(_, files)| !files.is_done());
             return Ok(None);
         };
         let (scan, _) = self.paint()?;
@@ -787,7 +789,7 @@ impl View {
 
     /// Take the files that were found since the last time. Returns for how many milliseconds to wait for input before
     /// the next step: looking for more files, or starting to (`start_lookup`), or drawing the ones that were found.
-    fn patience(&mut self, area: Area) -> Result<i32, String> {
+    fn patience(&mut self, area: Area) -> Result<u64, String> {
         let Some(files) = self.unknown_files(area)? else {
             return Ok(1000);
         };
@@ -795,6 +797,10 @@ impl View {
             return Ok(PAUSE);
         }
         let had_begun = files.has_begun();
+        let rest = files.age().map_or(0, |age| MORE_FILES.saturating_sub(age.as_millis() as u64));
+        if rest > 0 {
+            return Ok(rest);
+        }
         if !files.receive() {
             return Ok(if had_begun { MORE_FILES } else { FIRST_FILES });
         }
@@ -952,7 +958,7 @@ pub fn show(source: Source, side: Option<usize>) -> Result<Option<usize>, String
         let inputs = match waiting.take().filter(|inputs| !inputs.is_empty()) {
             Some(inputs) => inputs,
             None => {
-                let Some(inputs) = terminal.inputs(view.patience(area)?) else {
+                let Some(inputs) = terminal.inputs(view.patience(area)? as i32) else {
                     return Ok(view.side);
                 };
                 if inputs.is_empty() {

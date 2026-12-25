@@ -7,7 +7,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Weak};
-use std::thread;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 /// How many names are looked up for the selected extent. One in a large file with many snapshots can have
 /// thousands.
@@ -352,6 +353,15 @@ fn look_up(devices: &[PathBuf], fsid: Uuid, extents: &[DataExtent], found: &Send
     }
 }
 
+/// A thread that looks up files.
+struct Lookup {
+    thread: JoinHandle<()>,
+    /// Where the thread sends what it finds.
+    found: Receiver<Found>,
+    /// The thread stops when this is gone.
+    _wanted: Arc<()>,
+}
+
 /// The files in a square of the map, as far as they were looked up. A thread does that, because it can take long on a slow
 /// disk, or if there are many snapshots.
 pub struct Files {
@@ -360,8 +370,10 @@ pub struct Files {
     pub extents: Vec<(DataExtent, u64)>,
     /// What was found for the first ones.
     users: Vec<Found>,
-    /// Where the thread sends what it finds, if it was started; it stops when the Arc is gone.
-    thread: Option<(Receiver<Found>, Arc<()>)>,
+    /// The thread, from its start until everything was found.
+    lookup: Option<Lookup>,
+    /// When something was last taken from the thread.
+    received: Option<Instant>,
 }
 
 /// What the bytes of a square belong to, if it isn't a file with a name.
@@ -378,16 +390,21 @@ pub struct Rest {
 
 impl Files {
     pub fn new(extents: Vec<(DataExtent, u64)>) -> Files {
-        Files { extents, users: Vec::new(), thread: None }
+        Files { extents, users: Vec::new(), lookup: None, received: None }
     }
 
     pub fn is_started(&self) -> bool {
-        self.thread.is_some()
+        self.lookup.is_some()
     }
 
     /// Whether something was found.
     pub fn has_begun(&self) -> bool {
         !self.users.is_empty()
+    }
+
+    /// How long ago `receive` last took something, if it ever did.
+    pub fn age(&self) -> Option<Duration> {
+        self.received.map(|time| time.elapsed())
     }
 
     pub fn is_done(&self) -> bool {
@@ -397,30 +414,40 @@ impl Files {
     /// Start to look up the extents in the filesystem on `devices`, which has the UUID `fsid`.
     pub fn start(&mut self, devices: Vec<PathBuf>, fsid: Uuid) {
         let extents: Vec<DataExtent> = self.extents.iter().take(MOST_EXTENTS).map(|&(extent, _)| extent).collect();
-        let (sender, receiver) = channel();
+        let (sender, found) = channel();
         let wanted = Arc::new(());
         let is_wanted: Weak<()> = Arc::downgrade(&wanted);
-        thread::spawn(move || look_up(&devices, fsid, &extents, &sender, &|| is_wanted.strong_count() > 0));
-        self.thread = Some((receiver, wanted));
+        let thread = thread::spawn(move || look_up(&devices, fsid, &extents, &sender, &|| is_wanted.strong_count() > 0));
+        self.lookup = Some(Lookup { thread, found, _wanted: wanted });
     }
 
-    /// Take what the thread found since the last time. Returns whether that is something.
+    /// Take what the thread found since the last time. Returns whether that is something. Panics if the thread did.
     pub fn receive(&mut self) -> bool {
-        let Some((receiver, _)) = &self.thread else {
+        let Some(lookup) = &self.lookup else {
             return false;
         };
         let before = self.users.len();
         let has_ended = loop {
-            match receiver.try_recv() {
+            match lookup.found.try_recv() {
                 Ok(found) => self.users.push(found),
                 Err(error) => break error == TryRecvError::Disconnected,
             }
         };
-        if has_ended && !self.is_done() {
-            let error = self.users.last().and_then(|found| found.clone().err()).unwrap_or("the lookup ended too early".to_string());
-            self.users.resize(self.extents.len().min(MOST_EXTENTS), Err(error));
+        if has_ended {
+            if let Some(Err(panic)) = self.lookup.take().map(|lookup| lookup.thread.join()) {
+                std::panic::resume_unwind(panic);
+            }
+            // It only ends before it has looked everything up if the filesystem can't be opened any more.
+            if let Some(Err(error)) = self.users.last().cloned() {
+                self.users.resize(self.extents.len().min(MOST_EXTENTS), Err(error));
+            }
+            assert!(self.is_done(), "the thread looked everything up");
         }
-        self.users.len() > before
+        let has_received = self.users.len() > before;
+        if has_received {
+            self.received = Some(Instant::now());
+        }
+        has_received
     }
 
     /// Which files use `extent`, if that was looked up. Only the first extent has more than one name.
