@@ -19,6 +19,8 @@ const MOST_EXTENTS: usize = 2000;
 /// How often an extent is looked up if something can't be read: while the filesystem changes, blocks that were in use
 /// when it was opened can be overwritten.
 const ATTEMPTS: usize = 3;
+/// How many blocks of btrees are kept in memory.
+const MOST_BLOCKS: usize = 16384;
 /// How many directories deep a file can be: more would mean that they go in circles.
 const DEPTH: usize = 1000;
 /// How many bytes a compressed extent can have after decompression.
@@ -80,7 +82,7 @@ pub struct Finder {
     filesystem: Filesystem,
     /// The root of each tree.
     roots: BTreeMap<u64, Pointer>,
-    /// The blocks of btrees that were read so far.
+    /// The blocks of btrees that were read last, up to MOST_BLOCKS.
     blocks: HashMap<Pointer, Rc<Vec<u8>>>,
     buffer: Box<Buffer>,
 }
@@ -113,6 +115,9 @@ impl Finder {
         let superblock = &self.filesystem.superblock;
         let check = |bytes: &[u8]| Block::check(bytes, pointer, superblock).map(|_| bytes.to_vec());
         let bytes = Rc::new(self.filesystem.read(pointer.address, superblock.node_size as usize, &mut self.buffer, check)?);
+        if self.blocks.len() >= MOST_BLOCKS {
+            self.blocks.clear();
+        }
         self.blocks.insert(pointer, bytes.clone());
         Ok(bytes)
     }
