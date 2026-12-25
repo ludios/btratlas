@@ -1,7 +1,9 @@
+mod coloring;
 mod disk;
 mod format;
 #[cfg(test)]
 mod image_tests;
+mod map;
 mod model;
 mod parallel;
 mod scan;
