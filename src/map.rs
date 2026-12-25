@@ -806,7 +806,7 @@ impl Layout {
             };
             let end = (offset + length - done).min(tile.skipped + tile.length);
             let corner = ((index % self.columns) as i64 * outer - left, (index / self.columns) as i64 * outer - top);
-            if corner.0 < i64::from(size.0) && corner.1 < i64::from(size.1) && corner.0 + outer > 0 && corner.1 + outer > 0 {
+            if corner.0 < i64::from(size.0) + MARGIN && corner.1 < i64::from(size.1) + MARGIN && corner.0 + outer > -MARGIN && corner.1 + outer > -MARGIN {
                 for square in offset / square_size..=(end - 1) / square_size {
                     let (x, y) = hilbert(square, squares);
                     let columns = self.pixels_along(x, camera.zoom);
