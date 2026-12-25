@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const USAGE: &str = "\
-btratlas shows a btrfs filesystem as a map, and what it was like in earlier scans.
+btratlas shows a btrfs filesystem as a map, as it is now and in earlier scans.
 
 Usage:
   btratlas [PATH...]

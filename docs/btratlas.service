@@ -3,8 +3,8 @@ Description=Scan a btrfs filesystem for btratlas
 
 [Service]
 Type=oneshot
-# / is the filesystem's mount point. For each other filesystem, add a line that begins with ExecStart=- (with the hyphen, the
-# next ones are scanned even if this one can't be).
+# / is the filesystem's mount point. To scan others too, add a line for each, and begin all of them with ExecStart=- (with
+# the hyphen, the next ones are scanned even if one can't be).
 ExecStart=/usr/local/bin/btratlas scan /
 Nice=10
 IOSchedulingClass=idle

@@ -80,7 +80,7 @@ The space is cut into tiles, which fill the map in rows. A tile is 1 GiB on most
 
 Inside a tile, the addresses follow a Hilbert curve: it goes through all squares of the tile without a jump, so extents that are neighbors on the disk are neighbors on the map. It has another property that makes zooming work: with twice the squares in each direction, each square is replaced by four that share its addresses. So zooming in enlarges the picture and adds detail, and nothing moves elsewhere. The closest zoom has a square for each of the filesystem's sectors, which have 4 KiB on nearly all filesystems.
 
-(Rejected: rows of addresses, as `dimmscrub watch` has. Astra and Neon both preferred them, at least for a map that is zoomed in, because one can read addresses and lengths off them. But there, each zoom puts every address elsewhere on the screen, and one chunk of a large disk is a line one pixel high. The panel tells addresses and lengths.)
+(Rejected: rows of addresses, as `dimmscrub watch` has. Astra 6.3 and Gemini 4 Neon, two models that were asked for ideas, both preferred them, at least for a map that is zoomed in, because one can read addresses and lengths off them. But there, each zoom puts every address elsewhere on the screen, and one chunk of a large disk is a line one pixel high. The panel tells addresses and lengths.)
 
 A square has the average color of its sectors, as an average of light and not of the numbers that sRGB has for it. So one rule covers every zoom: a zoomed-out map is a blurred zoomed-in one. A tile is rarely a power of two of pixels wide, so there can be up to twice as many squares as pixels in each direction, and then a pixel is the average of the squares that it covers.
 
