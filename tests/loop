@@ -1,0 +1,12 @@
+#!/bin/sh
+# Run the tests that need root and loop devices, on HOST through ssh: tests/loop HOST [TEST-ARGUMENT...]
+#
+# The filesystems are on files in the memory of HOST (/dev/shm), of up to 5 GiB for each test, which stay nearly empty.
+set -eu
+host=$1; shift
+cd "$(dirname "$0")/.."
+binary=$(cargo test --no-run --message-format=json 2>/dev/null | jq -r 'select(.executable != null and .profile.test) | .executable')
+remote=/dev/shm/btrview-loop-tests.$$
+scp -q "$binary" "$host:$remote"
+trap 'ssh "$host" "rm $remote"' EXIT
+ssh "$host" "TMPDIR=/dev/shm $remote --ignored --skip time_of_each_step $*"

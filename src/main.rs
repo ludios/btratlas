@@ -4,6 +4,8 @@ mod format;
 #[cfg(test)]
 mod image_tests;
 mod lookup;
+#[cfg(test)]
+mod loop_tests;
 mod map;
 mod model;
 mod panel;

@@ -12,10 +12,10 @@ use std::time::Duration;
 const MIB: usize = 1 << 20;
 
 /// A directory that is deleted at the end of a test.
-struct Directory(PathBuf);
+pub struct Directory(pub PathBuf);
 
 impl Directory {
-    fn new() -> Directory {
+    pub fn new() -> Directory {
         static COUNT: AtomicU32 = AtomicU32::new(0);
         let path = std::env::temp_dir().join(format!("btrview-test.{}.{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
         std::fs::create_dir(&path).expect("the directory can be made");
