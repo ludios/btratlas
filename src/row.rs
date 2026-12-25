@@ -31,7 +31,7 @@ pub struct Row<A> {
     pieces: Vec<(String, String)>,
     /// How many characters wide it is, and can be.
     pub width: usize,
-    limit: usize,
+    pub limit: usize,
     /// Where a click does something.
     pub spots: Vec<(Range<usize>, A)>,
 }

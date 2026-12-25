@@ -80,6 +80,7 @@ enum Scale {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Area {
     line: usize,
+    column: usize,
     columns: usize,
     lines: usize,
     scale: Scale,
@@ -103,8 +104,9 @@ impl Area {
 
     /// The map's pixel at `x` and `y`, which are in characters and lines from the terminal's top left.
     fn pixel_at(&self, x: f64, y: f64) -> Option<(u32, u32)> {
+        let x = x - self.column as f64;
         let y = y - self.line as f64;
-        if y < 0.0 {
+        if x < 0.0 || y < 0.0 {
             return None;
         }
         let (width, height) = match self.scale {
@@ -132,17 +134,16 @@ type Keys<'a> = &'a [(&'a str, Action, bool)];
 #[derive(Default)]
 struct Screen {
     segments: Vec<Segment>,
-    /// The image of the map, if it is one, for the line `Area::line`.
+    /// The image of the map, if it is one, for the place that `Area` says.
     image: Option<(Area, Rc<String>)>,
     /// Where a click does something: the line, the columns, and what.
     spots: Vec<(usize, Range<usize>, Action)>,
 }
 
 impl Screen {
-    /// Add `row` at `line` and `column`. The rest of the line is cleared, and that comes first, because after a
-    /// character in the last column it would clear that one.
+    /// Add `row` at `line` and `column`. As many characters as it can have are cleared first.
     fn put(&mut self, line: usize, column: usize, row: &Row) {
-        self.segments.push(Segment { line, column, text: format!("\x1b[K{}", row.finish()) });
+        self.segments.push(Segment { line, column, text: format!("\x1b[{}X{}", row.limit, row.finish()) });
         self.spots.extend(row.spots.iter().map(|(columns, action)| (line, columns.start + column..columns.end + column, *action)));
     }
 }
@@ -366,9 +367,11 @@ impl View {
             (Some(side), Some(character)) if abilities.sixels => Scale::Squares { side, character, colors: abilities.colors.unwrap_or(256).min(256) },
             _ => Scale::Halves,
         };
+        let column = if is_wide { PANEL + 2 } else { 0 };
         Area {
             line: 1,
-            columns: if is_wide { width - PANEL - 2 } else { width },
+            column,
+            columns: width - column,
             lines: if is_wide { lines } else { lines.div_ceil(2) },
             scale,
             limit: abilities.limit.unwrap_or((usize::MAX, usize::MAX)),
@@ -543,14 +546,16 @@ impl View {
         }
 
         match self.picture(&scan, &painting, &layout, camera, area) {
-            Picture::Rows(rows) => screen.segments.extend(rows.iter().enumerate().map(|(index, text)| Segment { line: area.line + index, column: 0, text: text.clone() })),
+            Picture::Rows(rows) => screen.segments.extend(rows.iter().enumerate().map(|(index, text)| Segment { line: area.line + index, column: area.column, text: text.clone() })),
             Picture::Image(image) => screen.image = Some((area, image)),
         }
-        let is_beside = area.columns < width;
+        let is_beside = area.column > 0;
+        let columns = if is_beside { PANEL } else { width };
         // Under the map, the panel has as many lines as are left.
-        let (column, first, room) = if is_beside { (area.columns + 2, 1, lines) } else { (0, 1 + area.lines, lines.saturating_sub(area.lines)) };
+        let first = if is_beside { 1 } else { 1 + area.lines };
+        let room = (1 + lines).saturating_sub(first);
         let place = self.place(&scan, &painting, &layout, camera, area.size());
-        let (rows, about) = self.panel(&scan, &painting, place.as_ref(), width - column);
+        let (rows, about) = self.panel(&scan, &painting, place.as_ref(), columns);
         let mut offset = self.panel_offset;
         if std::mem::take(&mut self.is_new_selection) {
             // All of what is said of the selection, or at least its start.
@@ -558,7 +563,7 @@ impl View {
         }
         self.panel_offset = offset.min(rows.len().saturating_sub(room));
         for line in 0..room {
-            screen.put(first + line, column, rows.get(self.panel_offset + line).unwrap_or(&Row::new(width - column)));
+            screen.put(first + line, 0, rows.get(self.panel_offset + line).unwrap_or(&Row::new(columns)));
         }
         Ok(screen)
     }
@@ -767,7 +772,7 @@ fn update(old: &Screen, new: &Screen, is_lost: bool) -> String {
         let is_dropped = has_written && std::env::var_os("TMUX").is_some();
         if !is_same || is_dropped {
             // At the second ?2026, tmux draws the lines written since the first one over any image.
-            text += &format!("\x1b[{};1H{image}", area.line + 1);
+            text += &format!("\x1b[{};{}H{image}", area.line + 1, area.column + 1);
         }
     }
     text
@@ -830,7 +835,7 @@ pub fn show(source: Source, side: Option<usize>) -> Result<Option<usize>, String
                 Input::Key(key) => action_of(key),
                 Input::Special(key) => Some(action_of_special(key, size.1 / 2)),
                 Input::Mouse(button, x, y) => {
-                    let pixel = area.pixel_at(x, y).filter(|_| view.page == Page::Map && x < area.columns as f64);
+                    let pixel = area.pixel_at(x, y).filter(|_| view.page == Page::Map);
                     mouse(&mut view, area, &shown, &mut drag, button, (x, y), pixel)?
                 }
             };
@@ -888,24 +893,34 @@ mod tests {
 
     /// Whether `screen` keeps to a terminal of `size`.
     fn check(screen: &Screen, size: (usize, usize)) {
+        // The line and the columns that each thing has.
+        let mut taken = Vec::new();
         for Segment { line, column, text } in &screen.segments {
-            // Without the escape sequences.
+            // Without the escape sequences, but as wide as what one of them clears.
             let mut width = 0;
+            let mut cleared = 0;
             let mut rest = text.as_str();
             while let Some(character) = rest.chars().next() {
                 rest = &rest[character.len_utf8()..];
                 if character == '\x1b' {
-                    rest = &rest[rest.find(|character: char| character.is_ascii_alphabetic()).expect("the sequence ends") + 1..];
+                    let (sequence, after) = rest.split_at(rest.find(|character: char| character.is_ascii_alphabetic()).expect("the sequence ends") + 1);
+                    if let Some(count) = sequence.strip_suffix('X') {
+                        cleared = count[1..].parse().expect("it says how many characters to clear");
+                    }
+                    rest = after;
                 } else {
                     assert!(!character.is_control(), "{text:?}");
                     width += crate::row::width_of(character);
                 }
             }
-            assert!(*line < size.1 && column + width <= size.0, "at {line} {column} of {size:?}: {text:?}");
+            taken.push((*line, *column, column + width.max(cleared)));
         }
         if let Some((area, _)) = &screen.image {
-            assert!(area.line + area.lines <= size.1 && area.columns <= size.0);
+            taken.extend((area.line..area.line + area.lines).map(|line| (line, area.column, area.column + area.columns)));
         }
+        taken.sort_unstable();
+        assert!(taken.iter().all(|&(line, _, end)| line < size.1 && end <= size.0), "{taken:?} is on {size:?}");
+        assert!(taken.windows(2).all(|pair| pair[0].0 != pair[1].0 || pair[0].2 <= pair[1].1), "nothing of {taken:?} covers something else");
     }
 
     #[test]
@@ -949,7 +964,7 @@ mod tests {
                     _ => {
                         let x = random(size.0 * 10) as f64 / 10.0;
                         let y = random(size.1 * 10) as f64 / 10.0;
-                        let pixel = area.pixel_at(x, y).filter(|_| view.page == Page::Map && x < area.columns as f64);
+                        let pixel = area.pixel_at(x, y).filter(|_| view.page == Page::Map);
                         mouse(&mut view, area, &screen, &mut drag, buttons[random(buttons.len())], (x, y), pixel).expect("the scans can be read")
                     }
                 };
