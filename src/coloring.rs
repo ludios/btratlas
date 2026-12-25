@@ -764,7 +764,8 @@ fn summarize(coloring: Coloring, subject: Subject, painting: &Painting) -> Optio
                 return Some("there is no earlier scan to compare with".to_string());
             };
             let used = |scan: &Scan| scan.groups.iter().map(|group| group.used).sum::<u64>();
-            let (now, before) = (used(subject.scan), used(previous));
+            let now = used(subject.scan);
+            let before = used(previous);
             let change = if now >= before { format!("{} more", amount(now - before)) } else { format!("{} less", amount(before - now)) };
             let gone: u64 = previous.groups.iter().filter(|old| same_group(subject.scan, old).is_none()).map(|old| old.used).sum();
             let gone = if gone > 0 { format!(" and {} in chunks that are gone", amount(gone)) } else { String::new() };

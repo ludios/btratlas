@@ -144,7 +144,8 @@ impl Decoder {
                 _ => return None,
             };
             // Both count from 1.
-            let (x, y) = (x.max(1) as f64 - 1.0, y.max(1) as f64 - 1.0);
+            let x = x.max(1) as f64 - 1.0;
+            let y = y.max(1) as f64 - 1.0;
             return Some(match self.abilities.character.filter(|_| self.abilities.precise_mouse) {
                 Some((width, height)) => Input::Mouse(button, (x + 0.5) / width as f64, (y + 0.5) / height as f64),
                 None => Input::Mouse(button, x + 0.5, y + 0.5),

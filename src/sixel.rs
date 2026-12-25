@@ -155,7 +155,8 @@ mod tests {
         let mut picture = vec![vec![None; width]; height];
         let mut palette = HashMap::new();
         let mut color = 0;
-        let (mut x, mut top) = (0, 0);
+        let mut x = 0;
+        let mut top = 0;
         let mut rest = text;
         while let Some(first) = rest.chars().next() {
             rest = &rest[1..];

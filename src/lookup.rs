@@ -155,7 +155,8 @@ impl Finder {
     /// The path of the inode `inode` of the tree `tree` from the filesystem's top, as it is with the name
     /// `name` in the directory `directory` of that tree.
     fn path(&mut self, tree: u64, directory: u64, name: Vec<u8>) -> Result<Vec<u8>, String> {
-        let (mut tree, mut directory) = (tree, directory);
+        let mut tree = tree;
+        let mut directory = directory;
         let mut parts = vec![name];
         for _ in 0..DEPTH {
             let next = if directory != FIRST_INODE {

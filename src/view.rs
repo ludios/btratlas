@@ -226,7 +226,8 @@ fn clock(time: u64) -> String {
 fn mark(pixels: &mut [Color], size: Size, place: &(Range<i64>, Range<i64>), color: Color, gap: i64) {
     let around = (gap > 0).then_some((gap + 2, NOWHERE));
     for (distance, color) in around.into_iter().chain([(gap + 1, color)]) {
-        let (x, y) = (place.0.start - distance..place.0.end + distance, place.1.start - distance..place.1.end + distance);
+        let x = place.0.start - distance..place.0.end + distance;
+        let y = place.1.start - distance..place.1.end + distance;
         for (x, y) in y.clone().flat_map(|y| x.clone().map(move |x| (x, y))) {
             let is_edge = x == place.0.start - distance || x == place.0.end + distance - 1 || y == place.1.start - distance || y == place.1.end + distance - 1;
             if is_edge && (0..i64::from(size.0)).contains(&x) && (0..i64::from(size.1)).contains(&y) {
@@ -448,7 +449,8 @@ impl View {
         let first = self.current.saturating_sub(room / 2).min(self.entries.len().saturating_sub(room));
         let shown = &self.entries[first..self.entries.len().min(first + room)];
         let amounts: Vec<u64> = shown.iter().map(|entry| used(&entry.outline)).collect();
-        let (least, most) = (amounts.iter().copied().min().unwrap_or(0), amounts.iter().copied().max().unwrap_or(0));
+        let least = amounts.iter().copied().min().unwrap_or(0);
+        let most = amounts.iter().copied().max().unwrap_or(0);
         for (index, &used) in amounts.iter().enumerate() {
             let height = if most > least { ((used - least) * 7).div_ceil(most - least) } else { 3 };
             let bar = char::from_u32(0x2581 + height as u32).expect("there are 8 such characters");
@@ -851,7 +853,8 @@ fn mouse(view: &mut View, area: Area, shown: &Screen, drag: &mut Option<Drag>, b
     match (button, pixel) {
         (Button::Press, Some(pixel)) => *drag = Some(Drag { start: pixel, last: pixel, has_moved: false }),
         (Button::Press, None) => {
-            let (column, line) = (at.0 as usize, at.1 as usize);
+            let column = at.0 as usize;
+            let line = at.1 as usize;
             return Ok(shown.spots.iter().find(|(spot, columns, _)| *spot == line && columns.contains(&column)).map(|&(.., action)| action));
         }
         (Button::Drag, Some(pixel)) => {
@@ -944,7 +947,8 @@ mod tests {
                     0 => action_of(keys[random(keys.len())]),
                     1 => Some(action_of_special(specials[random(specials.len())], size.1)),
                     _ => {
-                        let (x, y) = (random(size.0 * 10) as f64 / 10.0, random(size.1 * 10) as f64 / 10.0);
+                        let x = random(size.0 * 10) as f64 / 10.0;
+                        let y = random(size.1 * 10) as f64 / 10.0;
                         let pixel = area.pixel_at(x, y).filter(|_| view.page == Page::Map && x < area.columns as f64);
                         mouse(&mut view, area, &screen, &mut drag, buttons[random(buttons.len())], (x, y), pixel).expect("the scans can be read")
                     }
