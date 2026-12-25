@@ -3,6 +3,7 @@
 //! those of Linux's include/uapi/linux/btrfs_tree.h, without BTRFS_.
 
 use std::fmt;
+use std::ops::Range;
 
 /// The largest block that a btree can have.
 pub const MAX_NODE_SIZE: usize = 65536;
@@ -14,7 +15,13 @@ pub const SUPERBLOCKS: [u64; 3] = [64 << 10, 64 << 20, 256 << 30];
 /// How much of a chunk is on one device before it goes on on the next, in the profiles that stripe.
 pub const STRIPE: u64 = 64 << 10;
 /// How much at the start of each device btrfs never allocates.
-pub const RESERVED: u64 = 1 << 20;
+const RESERVED: u64 = 1 << 20;
+
+/// The ranges of each device that btrfs keeps for itself: its start, and the copies of the superblock. A
+/// chunk can be where a copy is, but then doesn't use the place.
+pub fn kept_ranges() -> impl Iterator<Item = Range<u64>> {
+    std::iter::once(0..RESERVED).chain(SUPERBLOCKS[1..].iter().map(|&start| start..start + STRIPE))
+}
 
 /// The IDs of the btrees that btrview names. A subvolume's tree has FS_TREE, or an ID from
 /// FIRST_FREE to LAST_FREE.
@@ -29,7 +36,6 @@ pub mod tree {
     pub const UUID: u64 = 9;
     pub const FREE_SPACE: u64 = 10;
     pub const BLOCK_GROUP: u64 = 11;
-    pub const RAID_STRIPE: u64 = 12;
     pub const LOG: u64 = -6i64 as u64;
     pub const RELOC: u64 = -8i64 as u64;
     pub const DATA_RELOC: u64 = -9i64 as u64;
@@ -62,7 +68,6 @@ pub mod item {
     pub const ROOT_BACKREF: u8 = 144;
     pub const EXTENT: u8 = 168;
     pub const METADATA: u8 = 169;
-    pub const EXTENT_OWNER_REF: u8 = 172;
     pub const TREE_BLOCK_REF: u8 = 176;
     pub const EXTENT_DATA_REF: u8 = 178;
     pub const SHARED_BLOCK_REF: u8 = 182;
@@ -200,8 +205,6 @@ pub struct Superblock {
     pub sector_size: u32,
     pub node_size: u32,
     pub device_count: u64,
-    /// How many bytes of the filesystem's logical space are used.
-    pub bytes_used: u64,
     pub checksum_type: u16,
     pub has_free_space_tree: bool,
     pub has_block_group_tree: bool,
@@ -263,7 +266,6 @@ impl Superblock {
             sector_size,
             node_size,
             device_count: u64_at(bytes, 136),
-            bytes_used: u64_at(bytes, 120),
             checksum_type,
             has_free_space_tree: compat_ro & FREE_SPACE_TREE_VALID == FREE_SPACE_TREE_VALID,
             has_block_group_tree: compat_ro & BLOCK_GROUP_TREE != 0,
@@ -394,6 +396,26 @@ impl Chunk {
         self.stripes[first..first + self.mirrors()].iter().map(|(device, start)| (*device, start + row * STRIPE + offset % STRIPE)).collect()
     }
 
+    /// The logical ranges, counted from the chunk's start, that it can't use because of `kept_ranges`, by their
+    /// addresses.
+    pub fn kept(&self) -> Vec<Range<u64>> {
+        let mut found = Vec::new();
+        for (part, &(_, start)) in self.stripes.iter().enumerate() {
+            for kept in kept_ranges() {
+                let end = kept.end.min(start + self.part_length());
+                let mut address = kept.start.max(start);
+                while address < end {
+                    let next = end.min(start + (address - start + 1).next_multiple_of(STRIPE));
+                    found.extend(self.logical(part, address - start).map(|logical| logical..logical + next - address));
+                    address = next;
+                }
+            }
+        }
+        found.sort_unstable_by_key(|range| range.start);
+        found.dedup();
+        found
+    }
+
     /// The reverse of `places`: which logical byte, counted from the chunk's start, is `offset`
     /// bytes into the chunk's part number `part`; None if parity is there.
     pub fn logical(&self, part: usize, offset: u64) -> Option<u64> {
@@ -456,12 +478,6 @@ impl<'a> Block<'a> {
             })
         };
         if fits { Ok(block) } else { Err(format!("the btree's block at {address} is damaged")) }
-    }
-
-    /// The tree that the block was written for. (Snapshots share blocks with the tree that they
-    /// were made from.)
-    pub fn owner(self) -> u64 {
-        u64_at(self.0, 88)
     }
 
     /// How many items or pointers it has.
@@ -589,7 +605,7 @@ impl<'a> ExtentItem<'a> {
         Some(ExtentItem { references: u64_at(data, 0), generation: u64_at(data, 8), level, inline })
     }
 
-    /// The references that are in the item itself, without EXTENT_OWNER_REF, which isn't one.
+    /// The references that are in the item itself, without EXTENT_OWNER_REF (type 172), which isn't one.
     pub fn inline_references(&self) -> Vec<Reference> {
         let mut found = Vec::new();
         let mut rest = self.inline;

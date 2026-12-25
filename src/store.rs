@@ -495,7 +495,7 @@ pub fn thin(directory: &Path, now: Duration) -> Result<usize, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     /// A scan with every kind of extent, and numbers of many sizes.

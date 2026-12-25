@@ -1,8 +1,8 @@
 //! Tests of whole scans, of images that mkfs.btrfs fills without root.
 
 use crate::format::{Compression, Flags, SUPERBLOCKS, crc32c};
-use crate::model::{Checksums, Content, Data, FileFacts, Form, Scan};
-use crate::{scan, store};
+use crate::model::{Checksums, Content, Data, Form, Scan};
+use crate::{lookup, scan, store};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -76,7 +76,7 @@ fn data(scan: &Scan) -> Vec<(u64, Data)> {
 fn check(options: &[&str], compression: Compression) {
     let directory = Directory::new();
     let image = make_image(&directory.0, options);
-    let scan = scan::scan(&[image], None, Duration::from_secs(20), &|line| println!("{line}")).expect("the scan works");
+    let scan = scan::scan(std::slice::from_ref(&image), None, Duration::from_secs(20), &|line| println!("{line}")).expect("the scan works");
     assert_eq!(scan::count_wrong(&scan.groups, scan.sector_size), 0, "{options:?}");
     assert!(scan.groups.iter().any(|group| group.chunk.flags.has(Flags::METADATA) && !group.extents.is_empty()));
 
@@ -102,6 +102,15 @@ fn check(options: &[&str], compression: Compression) {
     let copies: u64 = noise.iter().filter(|(_, data)| data.is_copy).map(|extent| extent.0).sum();
     assert_eq!(copies, MIB as u64, "{options:?}");
     assert!(extents.iter().all(|(_, data)| data.checksums == Checksums::All && facts(data).dead_sectors == Some(0)), "{options:?}");
+
+    for group in &scan.groups {
+        for extent in group.extents.iter().filter(|extent| matches!(extent.content, Content::Data(_))) {
+            let users = |generation| lookup::users(std::slice::from_ref(&image), group.start + u64::from(extent.start) * sector, u64::from(extent.length) * sector, generation);
+            let names = users(extent.generation).expect("the extent is there").names;
+            assert!(names.len() == 1 && ["noise", "same noise", "text", "zeros"].contains(&names[0].as_str()), "{options:?}: {names:?}");
+            assert!(users(extent.generation + 1).is_err());
+        }
+    }
 
     let file = directory.0.join("1.scan");
     store::write(&scan, &file).expect("the scan can be written");
@@ -150,6 +159,6 @@ fn a_filesystem_that_is_too_new_is_refused() {
         superblock[..4].copy_from_slice(&checksum);
         image.write_all_at(&superblock, *start).expect("the image can be written");
     }
-    let error = scan::scan(&[path], None, Duration::from_secs(5), &|_| ()).err().expect("the scan fails");
+    let error = scan::scan(&[path], None, Duration::from_secs(5), &|_| ()).expect_err("the scan fails");
     assert!(error.contains("0x4000"), "{error}");
 }

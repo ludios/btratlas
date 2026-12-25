@@ -1,7 +1,7 @@
 //! Colorings: into which classes the sectors of a filesystem fall, for each thing that the map can
 //! show of them.
 
-use crate::format::{Compression, Flags, tree};
+use crate::format::{Compression, Flags, kept_ranges, tree};
 use crate::model::{Checksums, Content, Data, Extent, FileFacts, Form, Group, Sample, Scan};
 use crate::parallel;
 use std::collections::HashMap;
@@ -31,7 +31,7 @@ const COMMON: [(&str, Color); 5] = [
     ("superblocks, reserved", rgb(0xfcfbed)),
 ];
 /// The number of the first class that is a coloring's own.
-const OWN: u8 = COMMON.len() as u8;
+pub const OWN: u8 = COMMON.len() as u8;
 
 /// Sectors that are used, but that the coloring isn't about.
 const PLAIN: u32 = 0x5f6786;
@@ -412,10 +412,14 @@ pub fn paint(coloring: Coloring, subject: Subject) -> Painting {
         Coloring::Owner => paint_owner(scan, &mut classes),
         Coloring::Order => paint_order(scan, &mut classes),
     };
-    let runs = parallel::map(scan.groups.len(), None, || (), |_, index| paint(&scan.groups[index]));
+    let runs = parallel::map(scan.groups.len(), None, || (), |_, index| {
+        let group = &scan.groups[index];
+        let kept: Vec<(u32, u32)> = group.chunk.kept().iter().map(|range| ((range.start / u64::from(scan.sector_size)) as u32, (range.end / u64::from(scan.sector_size)) as u32)).collect();
+        paint_kept(paint(group), &kept)
+    });
 
     let mut totals = vec![0; classes.0.len()];
-    let mut on_devices = 0;
+    let mut in_chunks = 0;
     for (group, runs) in scan.groups.iter().zip(&runs) {
         let mut start = 0;
         for &(end, class) in runs {
@@ -423,14 +427,36 @@ pub fn paint(coloring: Coloring, subject: Subject) -> Painting {
             start = end;
         }
         let parts = group.chunk.part_length();
-        on_devices += parts * group.chunk.stripes.len() as u64;
+        in_chunks += parts * group.chunk.stripes.len() as u64;
         totals[usize::from(PARITY)] += parts * group.chunk.parities() as u64;
     }
     let devices: u64 = scan.devices.iter().map(|device| device.size).sum();
-    totals[usize::from(NO_CHUNK)] = devices.saturating_sub(on_devices);
+    let overlap = |start: u64, end: u64| kept_ranges().map(|kept| kept.end.min(end).saturating_sub(kept.start.max(start))).sum::<u64>();
+    let kept: u64 = scan.devices.iter().map(|device| overlap(0, device.size)).sum();
+    let kept_in_chunks: u64 = scan.groups.iter().flat_map(|group| group.chunk.stripes.iter().map(|&(_, start)| overlap(start, start + group.chunk.part_length()))).sum();
+    totals[usize::from(SUPERBLOCK)] = kept;
+    totals[usize::from(NO_CHUNK)] = devices.saturating_sub(in_chunks + kept - kept_in_chunks);
     let mut painting = Painting { classes: classes.0, runs, totals, summary: None };
     painting.summary = summarize(coloring, subject, &painting);
     painting
+}
+
+/// Give the class SUPERBLOCK to the sectors in the ranges `kept` (each its first sector and its end) that the scan
+/// knows nothing of according to `runs`, because nothing is there.
+fn paint_kept(runs: Vec<(u32, u8)>, kept: &[(u32, u32)]) -> Vec<(u32, u8)> {
+    if kept.is_empty() {
+        return runs;
+    }
+    let mut result = Runs::default();
+    for (end, class) in runs {
+        for &(kept_start, kept_end) in kept.iter().filter(|_| class == NOT_READ) {
+            result.add(kept_start.min(end).saturating_sub(result.end()), class);
+            // The kept ranges of two mirrors can overlap.
+            result.add(if kept_start <= result.end() { kept_end.min(end).saturating_sub(result.end()) } else { 0 }, SUPERBLOCK);
+        }
+        result.add(end - result.end(), class);
+    }
+    result.0
 }
 
 /// Makes the runs of a block group.
@@ -493,7 +519,7 @@ fn paint_fullness<'a>(scan: &'a Scan, usage: u32, classes: &mut Classes) -> Pain
 
 fn paint_free_space<'a>(scan: &'a Scan, classes: &mut Classes) -> Painter<'a> {
     let used = classes.add("used", PLAIN);
-    let splits = classes.add("small, between long free ranges", 0x4597fb);
+    let splits = classes.add("splits a long free range", 0x4597fb);
     let lengths = classes.add_lengths(&["16 KiB", "128 KiB", "1 MiB", "8 MiB", "64 MiB"], &[0x7a6002, 0x977803, 0xb69109, 0xd3ac33, 0xe9c96f, 0xffe6a3]);
     let sector = u64::from(scan.sector_size);
     Box::new(move |group| {
@@ -580,9 +606,9 @@ fn paint_changes<'a>(scan: &'a Scan, previous: Option<&'a Scan>, classes: &mut C
 
 fn paint_compression<'a>(scan: &'a Scan, classes: &mut Classes) -> Painter<'a> {
     let compressed = classes.add_all(&["compressed to under 1/4", "to under 1/2", "to under 3/4", "to more"], &[0xc9e0fe, 0x88bcfe, 0x3d94fd, 0x3072c1]);
-    let halved = classes.add("not, but zstd would halve it", 0xffcbae);
+    let halved = classes.add("not, zstd would halve it", 0xffcbae);
     let quartered = classes.add("not, zstd would save 1/4", 0xee7314);
-    let hopeless = classes.add("not, and would save less", 0x99490f);
+    let hopeless = classes.add("not, zstd would save less", 0x99490f);
     let unsampled = classes.add("not, and not sampled yet", 0x0f6f42);
     let preallocated = classes.add("preallocated", 0x7e3293);
     by_data(scan, classes, move |extent, data| match data.file {
@@ -713,7 +739,7 @@ fn summarize(coloring: Coloring, subject: Subject, painting: &Painting) -> Optio
         Coloring::Compression => {
             let Saving { sectors, saved, samples } = estimate_saving(subject.scan);
             // Fewer samples say too little.
-            (samples >= 100).then(|| format!("zstd would save about {} of the {} that aren't compressed, by {samples} samples", amount((saved * sector) as u64), amount((sectors * sector) as u64)))
+            (samples >= 100).then(|| format!("zstd would save about {} of the {} that aren't compressed, judging by {samples} samples", amount((saved * sector) as u64), amount((sectors * sector) as u64)))
         }
         Coloring::Waste => Some(format!("{} of copies, {} dead, {} of zeros", amount(total("copy of another extent")), amount(total("dead: part of no file")), amount(total("zeros")))),
         Coloring::Order => {
@@ -788,7 +814,9 @@ mod tests {
                 end = next;
             }
             assert_eq!(end, 1600, "{coloring:?}");
+            // The superblock's copy at 64 MiB is outside of the chunk.
             assert_eq!(painting.totals.iter().sum::<u64>(), 100 << 20, "{coloring:?}");
+            assert_eq!(painting.totals[usize::from(SUPERBLOCK)], (1 << 20) + (64 << 10));
         }
     }
 
@@ -799,6 +827,7 @@ mod tests {
             assert!(Coloring::ALL[..index].iter().all(|other| other.label().0 != coloring.label().0));
             let classes = paint(coloring, Subject { scan: &scan, previous: None, usage: 50 }).classes;
             for (index, class) in classes.iter().enumerate() {
+                assert!(class.name.len() <= 27, "the panel has room for {:?}", class.name);
                 assert!(classes[..index].iter().all(|other| other.name != class.name && other.color != class.color), "{coloring:?} has {class:?} twice");
             }
         }
@@ -834,9 +863,21 @@ mod tests {
     }
 
     #[test]
+    fn a_chunk_on_a_superblock_has_a_hole() {
+        let mut scan = scan(9, vec![extent(0, 100, 3)]);
+        // The chunk begins 100 sectors before the superblock's copy, and the kernel leaves out the 16 sectors there.
+        scan.groups[0].chunk.stripes[0].1 = (64 << 20) - 100 * 4096;
+        scan.groups[0].free = vec![(116, 1484)];
+        let expected = [(100, "data"), (116, "superblocks, reserved"), (1600, "free in chunks")];
+        assert_eq!(runs(Coloring::Kind, &scan, None), named(&expected));
+        assert_eq!(crate::scan::count_wrong(&scan.groups, 4096), 0);
+        assert_eq!(paint(Coloring::Kind, Subject { scan: &scan, previous: None, usage: 50 }).totals.iter().sum::<u64>(), 100 << 20);
+    }
+
+    #[test]
     fn small_extents_between_long_free_ranges_stand_out() {
         let scan = scan(9, vec![extent(0, 100, 3), extent(300, 5, 3), extent(600, 100, 3)]);
-        let expected = [(100, "used"), (300, "up to 1 MiB"), (305, "small, between long free ranges"), (600, "up to 8 MiB"), (700, "used"), (900, "up to 1 MiB"), (1600, "used")];
+        let expected = [(100, "used"), (300, "up to 1 MiB"), (305, "splits a long free range"), (600, "up to 8 MiB"), (700, "used"), (900, "up to 1 MiB"), (1600, "used")];
         assert_eq!(runs(Coloring::FreeSpace, &scan, None), named(&expected));
     }
 

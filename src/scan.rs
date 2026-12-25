@@ -1,7 +1,7 @@
 //! Scanning: reading as much of a filesystem's btrees, and of its data, as fits in a time limit.
 
 use crate::disk::{Buffer, Filesystem, Found, Root, Walk};
-use crate::format::{self, Block, Compression, ExtentItem, FileExtent, Key, Pointer, Reference, RegularExtent, RootItem, STRIPE, SUPERBLOCKS, item, tree, u64_at};
+use crate::format::{self, Block, Compression, ExtentItem, FileExtent, Key, Pointer, Reference, RegularExtent, RootItem, STRIPE, item, tree, u64_at};
 use crate::model::{Anatomy, Checksums, Content, Data, Extent, FileFacts, Form, Group, Sample, Scan, Tree};
 use crate::parallel;
 use std::collections::{BTreeMap, HashMap};
@@ -630,10 +630,10 @@ pub fn count_wrong(groups: &[Group], sector_size: u32) -> usize {
     let is_wrong = |group: &&Group| {
         let used: u64 = group.extents.iter().map(|extent| u64::from(extent.length)).sum();
         let free: u64 = group.free.iter().map(|&(_, length)| u64::from(length)).sum();
-        // Space that btrfs keeps for a superblock is neither.
-        let kept = SUPERBLOCKS.iter().filter(|&&start| group.chunk.stripes.iter().any(|&(_, part)| part < start + STRIPE && start < part + group.chunk.part_length())).count() as u64;
+        // What is kept for superblocks is neither. The ranges of two mirrors can overlap.
+        let kept: u64 = group.chunk.kept().iter().map(|range| range.end - range.start).sum();
         let filled = (used + free) * u64::from(sector_size);
-        used * u64::from(sector_size) != group.used || filled > group.chunk.length || group.chunk.length - filled > kept * STRIPE
+        used * u64::from(sector_size) != group.used || filled > group.chunk.length || group.chunk.length - filled > kept
     };
     groups.iter().filter(is_wrong).count()
 }

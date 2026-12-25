@@ -164,7 +164,7 @@ impl Filesystem {
     /// with the last one's error.
     pub fn read<T>(&self, address: u64, length: usize, buffer: &mut Buffer, mut accept: impl FnMut(&[u8]) -> Result<T, String>) -> Result<T, String> {
         let (start, chunk) = self.chunk_at(address).ok_or_else(|| format!("no chunk has the address {address}"))?;
-        let mut result = Err(format!("the device with the address {address} is missing"));
+        let mut result = Err(format!("the device with the address {address} is missing: the filesystem has {}, and btrview {}", self.superblock.device_count, self.devices.len()));
         for (id, physical) in chunk.places(address - start) {
             let Some(device) = self.devices.get(&id) else {
                 continue;

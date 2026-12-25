@@ -3,11 +3,17 @@ mod disk;
 mod format;
 #[cfg(test)]
 mod image_tests;
+mod lookup;
 mod map;
 mod model;
+mod panel;
 mod parallel;
+mod row;
 mod scan;
+mod sixel;
 mod store;
+mod terminal;
+mod view;
 
 use std::ffi::OsString;
 use std::os::unix::fs::DirBuilderExt;
@@ -18,6 +24,9 @@ const USAGE: &str = "\
 btrview shows a btrfs filesystem as a map, and what it was like in earlier scans.
 
 Usage:
+  btrview [PATH...]
+      Show the scans of a filesystem; make one first if there are none. ? shows
+      what the keys do. PATH can also be files that btrview scan wrote.
   btrview scan [--seconds N] [--output FILE] [PATH...]
       Scan the filesystem in about N seconds (default: 5), and keep the scan in
       /var/lib/btrview (or in ~/.local/state/btrview, if you aren't root).
@@ -32,15 +41,14 @@ all devices or image files of a filesystem that isn't mounted.";
 #[derive(Debug, PartialEq)]
 enum Command {
     Help,
+    View { paths: Vec<PathBuf> },
     Scan { limit: Duration, output: Option<PathBuf>, paths: Vec<PathBuf> },
 }
 
 /// Parse the arguments `arguments`, without the program's name.
 fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
     let mut arguments = arguments.into_iter().peekable();
-    if arguments.next_if(|argument| argument == "scan").is_none() {
-        return Ok(Command::Help);
-    }
+    let is_scan = arguments.next_if(|argument| argument == "scan").is_some();
     let mut limit = Duration::from_secs(5);
     let mut output = None;
     let mut paths = Vec::new();
@@ -48,11 +56,11 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, Strin
         let text = argument.to_string_lossy();
         if text == "--help" || text == "-h" {
             return Ok(Command::Help);
-        } else if text == "--seconds" {
+        } else if text == "--seconds" && is_scan {
             let value = arguments.next().ok_or("--seconds needs a number")?;
             let seconds = value.to_str().and_then(|value| value.parse().ok()).filter(|seconds| (0.0..=1e6).contains(seconds));
             limit = Duration::from_secs_f64(seconds.ok_or_else(|| format!("--seconds needs a number, not {value:?}"))?);
-        } else if text == "--output" {
+        } else if text == "--output" && is_scan {
             output = Some(arguments.next().ok_or("--output needs a file")?.into());
         } else if text.starts_with('-') {
             return Err(format!("there is no option {text}"));
@@ -63,7 +71,7 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, Strin
     if paths.is_empty() {
         paths.push("/".into());
     }
-    Ok(Command::Scan { limit, output, paths })
+    Ok(if is_scan { Command::Scan { limit, output, paths } } else { Command::View { paths } })
 }
 
 /// The directory in which the scans of the filesystem with the UUID `fsid` are kept.
@@ -100,12 +108,45 @@ fn make_scan(paths: &[PathBuf], limit: Duration, output: Option<&Path>) -> Resul
     Ok(())
 }
 
+/// The file that remembers how large the map's pixels were.
+fn settings_file() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|base| base.is_absolute());
+    Some(base.or_else(|| Some(Path::new(&std::env::var_os("HOME")?).join(".config")))?.join("btrview/pixels"))
+}
+
+/// Show the scans that `paths` name: scan files, or else the filesystem's own (see USAGE).
+fn view(paths: &[PathBuf]) -> Result<(), String> {
+    let is_file = |path: &PathBuf| path.extension().is_some_and(|extension| extension == "scan");
+    let source = if paths.iter().all(is_file) {
+        view::Source { files: paths.to_vec(), directory: None, devices: None }
+    } else {
+        let devices = disk::find_devices(paths)?;
+        let directory = scans_of(disk::Filesystem::open(&devices)?.superblock.fsid)?;
+        if store::list(&directory).is_empty() {
+            make_scan(paths, Duration::from_secs(5), None)?;
+        }
+        view::Source { files: store::list(&directory).into_iter().map(|(_, path)| path).collect(), directory: Some(directory), devices: Some(devices) }
+    };
+    let settings = settings_file();
+    // "none" is for characters instead of pixels.
+    let remembered = settings.as_ref().and_then(|path| std::fs::read_to_string(path).ok());
+    let before = remembered.map_or(Some(1), |text| text.trim().parse().ok().filter(|side| (1..=16).contains(side)));
+    let after = view::show(source, before)?;
+    if let Some(path) = settings.filter(|_| after != before) {
+        let text = after.map_or("none".to_string(), |side| side.to_string());
+        let result = std::fs::create_dir_all(path.parent().expect("it is in a directory")).and_then(|()| std::fs::write(&path, text + "\n"));
+        result.map_err(|error| format!("couldn't remember the size of the map's pixels in {}: {error}", path.display()))?;
+    }
+    Ok(())
+}
+
 fn main() {
     let result = parse(std::env::args_os().skip(1)).and_then(|command| match command {
         Command::Help => {
             println!("{USAGE}");
             Ok(())
         }
+        Command::View { paths } => view(&paths),
         Command::Scan { limit, output, paths } => make_scan(&paths, limit, output.as_deref()),
     });
     if let Err(error) = result {
