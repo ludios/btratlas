@@ -371,8 +371,8 @@ fn decode_outline(bytes: &[u8]) -> Damaged<(Scan, Vec<usize>)> {
         return Err("its sectors have an impossible size");
     }
     let devices = all.list(|all| Ok(DeviceItem { id: all.number()?, size: all.number()?, uuid: uuid(all)? }))?;
-    if devices.iter().any(|device| device.size > 1 << 56) {
-        return Err("a device has an impossible size");
+    if devices.iter().try_fold(0u64, |sum, device| sum.checked_add(device.size)).is_none_or(|sum| sum > 1 << 60) {
+        return Err("its devices have an impossible size");
     }
     let owners = all.list(Reader::number)?;
     let trees = all.list(|all| Ok(Tree { id: all.number()?, level: all.small()?, generation: all.number()?, nodes: all.number()?, leaves: all.number()?, followed: all.number()? }))?;
@@ -395,6 +395,9 @@ fn decode_outline(bytes: &[u8]) -> Damaged<(Scan, Vec<usize>)> {
         let chunk = Chunk::new(length, flags, stripes).ok_or("a chunk is impossible")?;
         if start < end || start.checked_add(length).is_none() {
             return Err("its chunks overlap");
+        }
+        if length / u64::from(sector_size) > u64::from(u32::MAX) {
+            return Err("a chunk is too large");
         }
         end = start + length;
         Ok(Group { start, chunk, used, extents: Vec::new(), free: Vec::new() })
@@ -575,6 +578,17 @@ pub mod tests {
         let scan = example();
         let file = encode(&scan);
         assert_eq!(decode(&file), Ok(scan));
+    }
+
+    #[test]
+    fn impossible_sizes_are_an_error() {
+        let mut scan = example();
+        scan.devices = (1..=3).map(|id| DeviceItem { id, size: 1 << 63, uuid: Uuid::default() }).collect();
+        assert_eq!(decode(&encode(&scan)), Err("its devices have an impossible size"));
+        let mut scan = example();
+        let chunk = Chunk::new(1 << 45, Flags(Flags::DATA), vec![(1, 1 << 20)]).expect("the chunk is valid");
+        scan.groups = vec![Group { start: 1 << 20, chunk, used: 0, extents: Vec::new(), free: Vec::new() }];
+        assert_eq!(decode(&encode(&scan)), Err("a chunk is too large"));
     }
 
     #[test]
