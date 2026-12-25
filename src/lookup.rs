@@ -229,8 +229,9 @@ impl Finder {
     }
 
     /// The paths, up to `most` of them, of the file in the tree `tree` that uses `extent` at `place`, which `places`
-    /// returned. None if that file isn't there, or doesn't use the extent there.
-    fn paths(&mut self, extent: DataExtent, tree: u64, place: (u64, u64, u64), most: usize) -> Result<Option<Vec<String>>, String> {
+    /// returned; an error instead of each that can't be found. None if that file isn't there, or doesn't use the extent
+    /// there.
+    fn paths(&mut self, extent: DataExtent, tree: u64, place: (u64, u64, u64), most: usize) -> Result<Option<Vec<Result<String, String>>>, String> {
         let (inode, first, last) = place;
         let key = |offset: u64| Key { object: inode, kind: item::EXTENT_DATA, offset };
         let mut is_there = false;
@@ -243,8 +244,7 @@ impl Finder {
         }
         // A file that was deleted while it is open has no name.
         let names = self.names(tree, inode)?.into_iter().take(most);
-        let paths: Result<_, String> = names.map(|(directory, name)| Ok(readable(&self.path(tree, directory, name)?))).collect();
-        paths.map(Some)
+        Ok(Some(names.map(|(directory, name)| self.path(tree, directory, name).map(|path| readable(&path))).collect()))
     }
 
     /// Find up to `most` names of files that use `extent`, or fewer if `is_wanted` returns false before that. None if the
@@ -266,30 +266,42 @@ impl Finder {
             Reference::Tree { .. } | Reference::SharedTree { .. } => (u64::MAX, u64::MAX, 0),
         });
         let mut users = Users { names: Vec::new(), has_more: items.len() >= MOST_ITEMS };
+        let is_enough = |names: &[String]| names.len() >= most || !is_wanted();
         let mut failure = None;
         let mut seen = HashSet::new();
         let subvolumes: Vec<u64> = self.roots.keys().copied().filter(|&tree| tree::has_files(tree)).collect();
         for reference in references {
+            if is_enough(&users.names) {
+                break;
+            }
+            let named = match reference {
+                // Balance also uses extents, in a tree without named files.
+                Reference::File { root, .. } if !tree::has_files(root) => continue,
+                Reference::File { root, .. } => Some(root),
+                _ => None,
+            };
             // A snapshot has the same inodes, at the same places in their files, but the extent's references only name the
-            // tree that the snapshot was made of, or a leaf that all of them share. Balance also uses extents, in a tree
-            // without named files.
-            let named = if let Reference::File { root, .. } = reference { Some(root) } else { None };
-            let trees = named.into_iter().filter(|&tree| tree::has_files(tree)).chain(subvolumes.iter().copied().filter(|&tree| Some(tree) != named));
+            // tree that the snapshot was made of, or a leaf that all of them share.
+            let trees = named.into_iter().chain(subvolumes.iter().copied().filter(|&tree| Some(tree) != named));
             let places = self.places(extent, reference).unwrap_or_else(|error| {
                 failure = Some(error);
                 Vec::new()
             });
             for (tree, &place) in trees.flat_map(|tree| places.iter().map(move |place| (tree, place))) {
-                if users.names.len() >= most || !is_wanted() {
-                    users.has_more = true;
-                    return Ok(Some(users));
+                if is_enough(&users.names) {
+                    break;
                 }
                 if seen.contains(&(tree, place.0)) || !self.roots.contains_key(&tree) {
                     continue;
                 }
                 match self.paths(extent, tree, place, most - users.names.len()) {
                     Ok(Some(paths)) => {
-                        users.names.extend(paths);
+                        for path in paths {
+                            match path {
+                                Ok(path) => users.names.push(path),
+                                Err(error) => failure = Some(error),
+                            }
+                        }
                         seen.insert((tree, place.0));
                     }
                     Ok(None) => {}
@@ -297,7 +309,7 @@ impl Finder {
                 }
             }
         }
-        users.has_more |= failure.is_some();
+        users.has_more |= is_enough(&users.names) || failure.is_some();
         failure.filter(|_| users.names.is_empty()).map_or(Ok(Some(users)), Err)
     }
 }
@@ -310,7 +322,8 @@ type Found = Result<Option<Users>, String>;
 fn look_up(devices: &[PathBuf], fsid: Uuid, extents: &[DataExtent], found: &Sender<Found>, is_wanted: &dyn Fn() -> bool) {
     let mut finder = Finder::open(devices, fsid);
     for (index, &extent) in extents.iter().enumerate() {
-        let most = if index == 0 { MOST_NAMES } else { 1 };
+        // One more than is shown, to find out whether there are more.
+        let most = if index == 0 { MOST_NAMES + 1 } else { 1 };
         let mut users = Err(String::new());
         for attempt in 0..ATTEMPTS {
             if attempt > 0 {
@@ -320,9 +333,12 @@ fn look_up(devices: &[PathBuf], fsid: Uuid, extents: &[DataExtent], found: &Send
                 Ok(finder) => finder.users(extent, most, is_wanted),
                 Err(error) => Err(error.clone()),
             };
-            if users.is_ok() {
+            if users.is_ok() || !is_wanted() {
                 break;
             }
+        }
+        if let Ok(Some(users)) = &mut users {
+            users.names.truncate(MOST_NAMES);
         }
         // If the filesystem can't be opened any more, the other extents would fail like this one.
         if !is_wanted() || found.send(users).is_err() || finder.is_err() {

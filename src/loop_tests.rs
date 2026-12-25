@@ -162,6 +162,13 @@ fn users(finder: &mut Finder, scan: &Scan, address: u64, most: usize) -> Users {
     users
 }
 
+/// The names of all files that use the extent of `scan` at `address`, of which there are fewer than 20.
+fn names(finder: &mut Finder, scan: &Scan, address: u64) -> Vec<String> {
+    let users = users(finder, scan, address, 20);
+    assert!(!users.has_more);
+    users.names
+}
+
 /// Check all that a scan says of a filesystem on `count` devices with the profiles `data` and `metadata`.
 fn check(count: usize, data: &str, metadata: &str) {
     let mounted = Mounted::new(count, &["--data", data, "--metadata", metadata]);
@@ -200,16 +207,16 @@ fn check(count: usize, data: &str, metadata: &str) {
         let mut finder = finder(&mounted, &scan);
         for &(address, length, file, number, data, references) in &extents {
             let facts = data.file.expect("every extent's file was read");
-            let mut users = |expected: &[&str]| assert_eq!(users(&mut finder, &scan, address, 20).names, expected);
+            let mut check_names = |expected: &[&str]| assert_eq!(names(&mut finder, &scan, address), expected);
             // The part of the extent, if any, that was written again.
             let dead = if file == 2 { (number + length).min(116).saturating_sub(number.max(100)) } else { 0 };
             let form = if file == 8 || (file == u32::MAX && data.checksums != Checksums::All) { Form::Preallocated } else { Form::Written(Compression::None) };
             assert_eq!((facts.form, facts.dead_sectors), (form, Some(dead as u16)), "file {file}, {number} {length}");
             assert_eq!(references, if dead > 0 && number < 100 && number + length > 116 || file == 3 || file == 8 { 2 } else { 1 }, "file {file}, {number} {length}");
             match file {
-                1 => users(&["large"]),
-                2 => users(&["overwritten"]),
-                3 => users(&["shared", "shared too"]),
+                1 => check_names(&["large"]),
+                2 => check_names(&["overwritten"]),
+                3 => check_names(&["shared", "shared too"]),
                 6 => assert_eq!(data.checksums, Checksums::None),
                 8 => assert_eq!(data.checksums, Checksums::Some),
                 u32::MAX if data.checksums == Checksums::All => assert_eq!((u32::from(data.zero_sectors), length), (length, 40)),
@@ -292,7 +299,7 @@ fn snapshots_share_until_they_are_written_to() {
     let found = extents(&mounted, &scan);
     assert!(found.iter().all(|extent| extent.5 == 3), "all three have each extent");
     let extent = found.iter().find(|extent| extent.2 == 300).expect("the file's extent is there");
-    assert_eq!(users(&mut finder(&mounted, &scan), &scan, extent.0, 20).names, ["first/300", "original/300", "second/300"]);
+    assert_eq!(names(&mut finder(&mounted, &scan), &scan, extent.0), ["first/300", "original/300", "second/300"]);
     assert_eq!(scan.trees.iter().filter(|tree| tree.id >= 256 && tree.leaves > 5).count(), 1, "the shared leaves count for one tree");
 
     // The first scan has what is dead only from before the extents were shared, but nothing of that changed.
@@ -324,7 +331,7 @@ fn snapshots_share_until_they_are_written_to() {
             1001 | 1002 => vec!["first/overwritten".to_string(), "second/overwritten".to_string()],
             file => vec![format!("first/{file}"), format!("second/{file}")],
         };
-        assert_eq!(users(&mut finder, &scan, address, 20).names, expected);
+        assert_eq!(names(&mut finder, &scan, address), expected);
     }
 }
 
