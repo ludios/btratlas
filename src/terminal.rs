@@ -214,7 +214,7 @@ pub struct Terminal {
 }
 
 impl Terminal {
-    /// Fails unless standard input and standard output are terminals.
+    /// Fails unless standard input is a terminal. Standard output has to be one too, which the caller checks.
     pub fn take() -> Result<Terminal, String> {
         let explain = |error: io::Error| format!("can't use the terminal: {error}");
         let mut settings: libc::termios = unsafe { std::mem::zeroed() };
