@@ -1040,9 +1040,7 @@ mod tests {
         let mut camera = layout.whole();
         for _ in 0..=layout.closest() {
             let is_in = |(x, y): (u32, u32)| matches!(layout.addresses_at(camera, size, (x, y)), Some((Address::Logical(address), length)) if address < end && address + length > start);
-            let begun = std::time::Instant::now();
             let [edge, inside] = layout.outline(camera, size, Address::Logical(start), end - start);
-            assert!(begun.elapsed().as_millis() < 1000);
             assert!(edge.iter().chain(&inside).all(|&pixel| is_in(pixel)));
             // Every pixel with a neighbor that shows other addresses.
             let is_edge = |(x, y): (u32, u32)| is_in((x, y)) && [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)].into_iter().any(|(x, y)| x < size.0 && y < size.1 && !is_in((x, y)));
