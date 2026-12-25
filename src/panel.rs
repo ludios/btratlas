@@ -493,7 +493,7 @@ pub fn trees(scan: &Scan, width: usize) -> Vec<Row> {
 }
 
 /// The keys, with what they do.
-const KEYS: [(&str, &str); 14] = [
+const KEYS: [(&str, &str); 15] = [
     ("1 to 9, 0, o, t", "choose what the colors show; or click on its name"),
     ("arrow keys", "move the selection; or click on a place"),
     ("+ -", "zoom in and out at the selection; the wheel does it at the mouse"),
@@ -503,9 +503,10 @@ const KEYS: [(&str, &str); 14] = [
     ("v", "switch between the devices, and the logical addresses that btrfs gives to its chunks"),
     ("[ ]", "change the N of btrfs balance -dusage=N -musage=N, for the coloring Fullness"),
     ("p", "change the size of the map's pixels, or draw it with characters"),
-    ("i", "show the btrees"),
+    ("i", "show the btrees, or go back to the map"),
     ("PgUp PgDn", "scroll what is beside the map, or the page"),
-    ("?", "show this page"),
+    ("j k", "the same, by one line"),
+    ("?", "show this page, or go back to the map"),
     ("Ctrl-L", "draw everything again"),
     ("q", "quit"),
 ];
@@ -526,14 +527,21 @@ pub fn help(coloring: Coloring, width: usize) -> Vec<Row> {
         add(PLAIN, "");
     }
     add(BOLD, "The map");
-    let map = "Each tile is a range of addresses, as long as most chunks are: usually 1 GiB. Inside, the addresses follow a Hilbert curve from the top left corner to the top right one, so what is close on the disk is close on the map. Zooming in cuts each square into four. A square has the average color of what is in it.";
-    for line in wrap(map, width.clamp(2, 100)) {
-        add(PLAIN, &line);
+    let map = [
+        "Each tile is a range of addresses, as long as most chunks are: usually 1 GiB. Inside, the addresses follow a Hilbert curve from the top left corner to the top right one, so what is close on the disk is close on the map. Zooming in cuts each square into four, until it is one sector. A square has the average color of what is in it.",
+        "The panel names the files that use the selected extent, and those that have the most of the selected square. If several files share an extent, the square's table counts it for one of them. The names come from the filesystem as it is now, so only the newest scan has them. btrview has to read the devices for this, which usually only root can do.",
+    ];
+    for paragraph in map {
+        for line in wrap(paragraph, width.clamp(2, 100)) {
+            add(PLAIN, &line);
+        }
+        add(PLAIN, "");
     }
-    add(PLAIN, "");
     add(BOLD, "Keys");
     for (key, meaning) in KEYS {
-        add(PLAIN, &format!("{key:<17}{meaning}"));
+        for (index, line) in wrap(meaning, width.saturating_sub(17).max(2)).iter().enumerate() {
+            add(PLAIN, &format!("{:<17}{line}", if index == 0 { key } else { "" }));
+        }
     }
     rows
 }
