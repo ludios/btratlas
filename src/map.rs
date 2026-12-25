@@ -50,7 +50,8 @@ struct Tile {
 /// ends at the top right. In a grid of twice as many squares each way, the squares `4 * index` to
 /// `4 * index + 3` are where this one is.
 fn hilbert(index: u64, side: u32) -> (u32, u32) {
-    let (mut x, mut y) = (0, 0);
+    let mut x = 0;
+    let mut y = 0;
     let mut rest = index;
     let mut size = 1;
     while size < side {
@@ -92,9 +93,10 @@ fn hilbert_index(mut x: u32, mut y: u32, side: u32) -> u64 {
 /// Where everything has its place, whichever of a filesystem's scans is shown.
 #[derive(Debug, PartialEq)]
 pub struct Frame {
-    /// The logical address and the length of each chunk of any scan. If several had the same address, the
-    /// greatest length.
-    chunks: BTreeMap<u64, u64>,
+    /// Ranges of logical addresses that chunks of any scan have: their starts and lengths. Each chunk of each scan begins
+    /// one, and has the next ones too if a chunk of another scan begins in it, which btrfs can place where a deleted
+    /// one was.
+    ranges: Vec<(u64, u64)>,
     /// The devices, in the order of their IDs.
     devices: Vec<DeviceFrame>,
     /// The length of most chunks, and of most parts of them on a device.
@@ -115,6 +117,7 @@ struct DeviceFrame {
 impl Frame {
     /// Make the frame of the scans `scans`, of one filesystem. Only their outlines matter.
     pub fn new<'a>(scans: impl IntoIterator<Item = &'a Scan>) -> Frame {
+        // The length of the longest chunk that begins at each address.
         let mut chunks = BTreeMap::new();
         let mut sizes = BTreeMap::new();
         // How many bytes of chunks begin at each address of each device.
@@ -143,15 +146,23 @@ impl Frame {
             let origin = origins.into_iter().max_by_key(|&(_, bytes)| bytes).map_or(0, |(start, _)| start);
             DeviceFrame { id, size, origin }
         });
-        Frame { devices: devices.collect(), chunk_length: tile_size(typical(chunks.values().copied().collect()), sector_size), part_length, sector_size, chunks }
+        let mut ranges = Vec::new();
+        // The end of the chunks so far.
+        let mut end = 0;
+        let nexts = chunks.keys().skip(1).copied().chain([u64::MAX]);
+        for ((&start, &length), next) in chunks.iter().zip(nexts) {
+            end = end.max(start + length);
+            ranges.push((start, end.min(next) - start));
+        }
+        Frame { ranges, devices: devices.collect(), chunk_length: tile_size(typical(chunks.into_values().collect()), sector_size), part_length, sector_size }
     }
 
-    /// The tiles of `size` bytes that `space` has: those of each device, or those of all chunks, each of
-    /// which begins a new one.
+    /// The tiles of `size` bytes that `space` has: those of each device, or those of all `ranges`, each of which begins a
+    /// new one.
     fn tiles(&self, space: Space, size: u64) -> Vec<Vec<Tile>> {
         let from = |start: Address, length: u64| (0..length).step_by(size as usize).map(move |offset| Tile { start: start.after(offset), skipped: 0, length: size.min(length - offset) });
         if space == Space::Logical {
-            return vec![self.chunks.iter().flat_map(|(&start, &length)| from(Address::Logical(start), length)).collect()];
+            return vec![self.ranges.iter().flat_map(|&(start, length)| from(Address::Logical(start), length)).collect()];
         }
         let tiles = self.devices.iter().map(|&DeviceFrame { id, size: device_size, origin }| {
             let origin = (origin % size).min(device_size);
@@ -244,6 +255,11 @@ impl Layout {
         parts.values_mut().for_each(|parts| parts.sort_unstable_by_key(|part| part.start));
 
         let mut tile_size = if space == Space::Devices { frame.part_length } else { frame.chunk_length };
+        let bytes: u64 = frame.devices.iter().map(|device| device.size).sum();
+        // As many tiles as there are pixels don't fit in any case.
+        while space == Space::Devices && bytes / tile_size > u64::from(size.0) * u64::from(size.1) && tile_size < 1 << 60 {
+            tile_size *= 4;
+        }
         loop {
             let tiles = frame.tiles(space, tile_size);
             let (columns, side) = fit(&tiles.iter().map(Vec::len).collect::<Vec<_>>(), size);
@@ -304,7 +320,7 @@ impl Layout {
         let along = |center: f64, tiles: usize, pixels: u32| {
             let side = f64::from(self.outer_side(camera.zoom));
             let hidden = (tiles as f64 * side - f64::from(pixels)).max(0.0);
-            (center * side - f64::from(pixels) / 2.0).clamp(0.0, hidden) as i64
+            (center * side - f64::from(pixels) / 2.0).clamp(0.0, hidden).round() as i64
         };
         (along(camera.center.0, self.columns, size.0), along(camera.center.1, self.rows(), size.1))
     }
@@ -314,22 +330,26 @@ impl Layout {
     pub fn settle(&self, camera: Camera, size: Size) -> Camera {
         let side = f64::from(self.outer_side(camera.zoom));
         let origin = self.origin(camera, size);
-        let along = |center: f64, tiles: usize, pixels: u32, origin: i64| {
-            if tiles as f64 * side <= f64::from(pixels) { tiles as f64 / 2.0 } else { center.clamp(origin as f64 / side, (origin as f64 + f64::from(pixels)) / side) }
+        let along = |origin: i64, tiles: usize, pixels: u32| {
+            if tiles as f64 * side <= f64::from(pixels) { tiles as f64 / 2.0 } else { (origin as f64 + f64::from(pixels) / 2.0) / side }
         };
-        let middle = |origin: i64, pixels: u32| (origin as f64 + f64::from(pixels) / 2.0) / side;
-        let center = (along(middle(origin.0, size.0), self.columns, size.0, origin.0), along(middle(origin.1, size.1), self.rows(), size.1, origin.1));
-        Camera { center, ..camera }
+        Camera { center: (along(origin.0, self.columns, size.0), along(origin.1, self.rows(), size.1)), ..camera }
     }
 
     /// The camera after making everything twice as large (`is_closer`) or half as large, so that
     /// what is at the pixel `pixel` of a picture of `size` stays there, as far as possible.
     pub fn zoomed(&self, camera: Camera, size: Size, pixel: (u32, u32), is_closer: bool) -> Camera {
         let zoom = if is_closer { (camera.zoom + 1).min(self.closest()) } else { camera.zoom.saturating_sub(1) };
-        let point = self.point(camera, size, pixel);
-        let side = f64::from(self.outer_side(zoom));
-        let along = |point: f64, pixel: u32, pixels: u32| point + (f64::from(pixels) / 2.0 - f64::from(pixel)) / side;
-        self.settle(Camera { zoom, center: (along(point.0, pixel.0, size.0), along(point.1, pixel.1, size.1)) }, size)
+        let origin = self.origin(camera, size);
+        let along = |origin: i64, pixel: u32, pixels: u32| {
+            let from_edge = origin + i64::from(pixel);
+            let outer = i64::from(self.outer_side(camera.zoom));
+            // Which part of its tile is to the left of the pixel's middle. The line beside the tile doesn't grow with it.
+            let part = (((from_edge % outer) as f64 + 0.5) / f64::from(self.inner_side(camera.zoom))).min(1.0);
+            let new_place = (from_edge / outer) as f64 * f64::from(self.outer_side(zoom)) + part * f64::from(self.inner_side(zoom));
+            (new_place + f64::from(pixels) / 2.0 - f64::from(pixel) - 0.5) / f64::from(self.outer_side(zoom))
+        };
+        self.settle(Camera { zoom, center: (along(origin.0, pixel.0, size.0), along(origin.1, pixel.1, size.1)) }, size)
     }
 
     /// The camera after moving the picture's content by `pixels` to the left and up.
@@ -339,20 +359,15 @@ impl Layout {
         self.settle(Camera { center, ..camera }, size)
     }
 
-    /// The point of the map at the pixel `pixel` of a picture of `size`, in tiles from the top left.
-    fn point(&self, camera: Camera, size: Size, pixel: (u32, u32)) -> (f64, f64) {
-        let origin = self.origin(camera, size);
-        let side = f64::from(self.outer_side(camera.zoom));
-        ((origin.0 as f64 + f64::from(pixel.0) + 0.5) / side, (origin.1 as f64 + f64::from(pixel.1) + 0.5) / side)
-    }
-
     /// The addresses of the square at the pixel `pixel` of a picture of `size`: the first, and how many
     /// bytes there are. None if there are no addresses.
     pub fn addresses_at(&self, camera: Camera, size: Size, pixel: (u32, u32)) -> Option<(Address, u64)> {
         let origin = self.origin(camera, size);
         let outer = i64::from(self.outer_side(camera.zoom));
-        let (x, y) = (origin.0 + i64::from(pixel.0), origin.1 + i64::from(pixel.1));
-        let (column, row) = ((x / outer) as usize, (y / outer) as usize);
+        let x = origin.0 + i64::from(pixel.0);
+        let y = origin.1 + i64::from(pixel.1);
+        let column = (x / outer) as usize;
+        let row = (y / outer) as usize;
         if column >= self.columns {
             return None;
         }
@@ -420,7 +435,8 @@ impl Layout {
     /// Which columns of a tile's pixels show the column `square` of its squares, or the same for rows. If there are more
     /// squares than pixels, that is a pixel that shows others too.
     fn pixels_along(&self, square: u32, zoom: u32) -> Range<i64> {
-        let (squares, inner) = (u64::from(self.squares(zoom)), u64::from(self.inner_side(zoom)));
+        let squares = u64::from(self.squares(zoom));
+        let inner = u64::from(self.inner_side(zoom));
         let square = u64::from(square);
         if squares > inner {
             let pixel = (square * inner / squares) as i64;
@@ -440,18 +456,28 @@ impl Layout {
             let pixels = self.pixels_along((point.fract() * squares) as u32, camera.zoom);
             tile + pixels.start..tile + pixels.end
         };
-        let (x, y) = (along(point.0, origin.0), along(point.1, origin.1));
+        let x = along(point.0, origin.0);
+        let y = along(point.1, origin.1);
         (x.end > 0 && y.end > 0 && x.start < i64::from(size.0) && y.start < i64::from(size.1)).then_some((x, y))
     }
 
-    /// Call `each` with the classes that `length` bytes from `address` have in `painting` of `scan`,
-    /// each with a number of bytes.
+    /// Call `each` with the classes that `length` bytes from `address` have in `painting` of `scan`, each with a number of
+    /// bytes. Logical addresses have to be in one of `Frame::ranges`. For a long range of a device with stripes, the
+    /// numbers are estimates: see `chunks_on`.
     pub fn classes_at(&self, scan: &Scan, painting: &Painting, address: Address, length: u64, mut each: impl FnMut(u8, u64)) {
         match address {
             Address::Logical(address) => {
                 let index = scan.groups.partition_point(|group| group.start <= address).checked_sub(1);
                 match index.filter(|&index| address - scan.groups[index].start < scan.groups[index].chunk.length) {
-                    Some(index) => classes_in(scan, painting, index, address - scan.groups[index].start, length, &mut each),
+                    Some(index) => {
+                        let group = &scan.groups[index];
+                        // Another scan's chunk can be longer.
+                        let inside = length.min(group.start + group.chunk.length - address);
+                        classes_in(scan, painting, index, address - group.start, inside, &mut each);
+                        if inside < length {
+                            each(NO_CHUNK, length - inside);
+                        }
+                    }
                     None => each(NO_CHUNK, length),
                 }
             }
@@ -486,20 +512,22 @@ impl Layout {
             }
             let end = range.end.min(part.start + part.length);
             let chunk = &scan.groups[part.group].chunk;
-            let (width, count) = (chunk.width(), chunk.stripes.len() as u64);
-            if width == 1 {
+            let width = chunk.width();
+            if width == 1 && chunk.parities() == 0 {
                 classes_in(scan, painting, part.group, start - part.start, end - start, each);
                 start = end;
             } else if end - start > 16 * STRIPE {
                 // So many stripes that their classes are about those of the rows of stripes that they
                 // are in.
-                let parity = (end - start) * chunk.parities() as u64 / count;
+                let parity = (end - start) * chunk.parities() as u64 / chunk.stripes.len() as u64;
                 let row = |address: u64| (address - part.start) / STRIPE * STRIPE * width;
                 let bytes = row(end) - row(start);
                 classes_in(scan, painting, part.group, row(start), bytes, &mut |class, amount| {
                     each(class, (amount as f64 / bytes as f64 * (end - start - parity) as f64) as u64);
                 });
-                each(PARITY, parity);
+                if parity > 0 {
+                    each(PARITY, parity);
+                }
                 start = end;
             }
             while start < end {
@@ -538,27 +566,44 @@ impl Layout {
         let outer = i64::from(self.outer_side(camera.zoom));
         let inner = i64::from(self.inner_side(camera.zoom));
         let squares = self.squares(camera.zoom);
-        // The column or row of a tile's squares that the pixel `pixel` of the tile shows.
-        let square_at = |pixel: i64| (pixel * i64::from(squares) / inner) as u32;
+        // The first and the last column of a tile's squares that the pixel column `pixel` of the tile covers, or the same
+        // for rows.
+        let first_at = |pixel: i64| (pixel * i64::from(squares) / inner) as u32;
+        let last_at = |pixel: i64| (((pixel + 1) * i64::from(squares) - 1) / inner) as u32;
 
+        // The pixel at which the tile with an index begins.
+        let corner_of = |index: usize| ((index % self.columns) as i64 * outer - left, (index / self.columns) as i64 * outer - top);
         let visible = |tile: &(usize, &Option<Tile>)| {
-            let (x, y) = ((tile.0 % self.columns) as i64 * outer - left, (tile.0 / self.columns) as i64 * outer - top);
+            let (x, y) = corner_of(tile.0);
             tile.1.is_some() && x + inner > 0 && y + inner > 0 && x < i64::from(size.0) && y < i64::from(size.1)
         };
         let shown: Vec<(usize, &Option<Tile>)> = self.tiles.iter().enumerate().filter(visible).collect();
-        // The work is split evenly, though there may be a single tile.
-        let per_tile = u64::from(squares).pow(2);
-        let piece = per_tile.min(4096);
-        let pieces = per_tile / piece;
-        let drawn = parallel::map(shown.len() * pieces as usize, None, || (), |_, number| {
-            let (index, tile) = shown[number / pieces as usize];
+        // The first and the last column of squares of each tile, and row, that are in the picture.
+        let window_of = |index: usize| {
+            let corner = corner_of(index);
+            let along = |corner: i64, pixels: u32| (first_at((-corner).max(0)), last_at((i64::from(pixels) - 1 - corner).min(inner - 1)));
+            (along(corner.0, size.0), along(corner.1, size.1))
+        };
+        // The work is split into pieces of the curve, each of which covers a square of `piece_side` by `piece_side`.
+        let piece_side = squares.min(64);
+        let piece = u64::from(piece_side).pow(2);
+        let mut pieces = Vec::new();
+        for (number, &(index, _)) in shown.iter().enumerate() {
+            let (columns, rows) = window_of(index);
+            for first in (0..u64::from(squares).pow(2)).step_by(piece as usize) {
+                let (x, y) = hilbert(first, squares);
+                let is_in = |at: u32, window: (u32, u32)| at / piece_side * piece_side <= window.1 && at / piece_side * piece_side + piece_side > window.0;
+                if is_in(x, columns) && is_in(y, rows) {
+                    pieces.push((number, first));
+                }
+            }
+        }
+        let drawn = parallel::map(pieces.len(), None, || (), |_, piece_index| {
+            let (number, first) = pieces[piece_index];
+            let (index, tile) = shown[number];
             let tile = tile.as_ref().expect("only those that are there are shown");
-            let corner = ((index % self.columns) as i64 * outer - left, (index / self.columns) as i64 * outer - top);
-            // The first and the last square that is in the picture.
-            let along = |corner: i64, pixels: u32| (square_at((-corner).max(0)), square_at((i64::from(pixels) - 1 - corner).min(inner - 1)));
-            let (columns, rows) = (along(corner.0, size.0), along(corner.1, size.1));
+            let (columns, rows) = window_of(index);
             let mut found = Vec::new();
-            let first = number as u64 % pieces * piece;
             for square in first..first + piece {
                 let (x, y) = hilbert(square, squares);
                 if x < columns.0 || x > columns.1 || y < rows.0 || y > rows.1 {
@@ -577,39 +622,57 @@ impl Layout {
                 });
                 found.push((x, y, sum.map(|value| (value / bytes.max(1) as f64) as f32)));
             }
-            (number / pieces as usize, found)
+            (number, found)
         });
-        let mut tiles = vec![vec![background.map(|value| to_linear(value) as f32); per_tile as usize]; shown.len()];
-        for (tile, found) in drawn {
+        // The light of each tile's squares that are in its window, in rows.
+        let windows: Vec<_> = shown.iter().map(|&(index, _)| window_of(index)).collect();
+        let mut tiles: Vec<Vec<[f32; 3]>> = windows.iter().map(|&(columns, rows)| {
+            vec![background.map(|value| to_linear(value) as f32); (columns.1 - columns.0 + 1) as usize * (rows.1 - rows.0 + 1) as usize]
+        }).collect();
+        let place = |(columns, rows): ((u32, u32), (u32, u32)), x: u32, y: u32| ((y - rows.0) * (columns.1 - columns.0 + 1) + x - columns.0) as usize;
+        for (number, found) in drawn {
             for (x, y, light) in found {
-                tiles[tile][y as usize * squares as usize + x as usize] = light;
+                tiles[number][place(windows[number], x, y)] = light;
             }
         }
-        // Which of a tile's rows or columns of squares each pixel covers, and how much of the pixel each has.
-        let covered: Vec<Vec<(usize, f32)>> = (0..inner).map(|pixel| {
-            let (squares, inner) = (i64::from(squares), inner);
-            if squares <= inner {
-                return vec![((pixel * squares / inner) as usize, 1.0)];
-            }
-            // In parts of a square, of which each square has `inner`.
-            let (start, end) = (pixel * squares, (pixel + 1) * squares);
-            (start / inner..=(end - 1) / inner).map(|square| (square as usize, ((end.min((square + 1) * inner) - start.max(square * inner)) as f64 / squares as f64) as f32)).collect()
-        }).collect();
+        // For each column of the picture's pixels: which column of tiles it is in, and which of the tile's columns of
+        // squares it covers, each with the share of the pixel that it has; None between tiles. Or the same for rows.
+        let covered = |pixels: u32, origin: i64| {
+            let columns = (0..i64::from(pixels)).map(|pixel| {
+                let tile = (pixel + origin) / outer;
+                let pixel = (pixel + origin) % outer;
+                if pixel >= inner {
+                    return None;
+                }
+                if i64::from(squares) <= inner {
+                    return Some((tile as usize, vec![(first_at(pixel), 1.0)]));
+                }
+                let share = |square: u32| {
+                    // In parts of a square, of which each square has `inner`.
+                    let start = (pixel * i64::from(squares)).max(i64::from(square) * inner);
+                    let end = ((pixel + 1) * i64::from(squares)).min((i64::from(square) + 1) * inner);
+                    (end - start) as f32 / squares as f32
+                };
+                Some((tile as usize, (first_at(pixel)..=last_at(pixel)).map(|square| (square, share(square))).collect()))
+            });
+            columns.collect::<Vec<Option<(usize, Vec<(u32, f32)>)>>>()
+        };
+        let columns = covered(size.0, left);
+        let rows = covered(size.1, top);
         let numbers: HashMap<usize, usize> = shown.iter().enumerate().map(|(number, &(index, _))| (index, number)).collect();
 
-        let rows = parallel::map(size.1 as usize, None, || (), |_, y| {
-            let (row, in_row) = ((y as i64 + top) / outer, (y as i64 + top) % outer);
-            let pixels = (0..i64::from(size.0)).map(|x| {
-                let (column, in_column) = ((x + left) / outer, (x + left) % outer);
-                let is_tile = (column as usize) < self.columns && in_column < inner && in_row < inner;
-                let number = if is_tile { numbers.get(&(row as usize * self.columns + column as usize)) } else { None };
-                let Some(&number) = number else {
+        let pixels = parallel::map(rows.len(), None, || (), |_, y| {
+            let pixels = columns.iter().map(|column| {
+                let (Some((column, xs)), Some((row, ys))) = (column, &rows[y]) else {
+                    return background;
+                };
+                let Some(&number) = numbers.get(&(row * self.columns + column)).filter(|_| *column < self.columns) else {
                     return background;
                 };
                 let mut light = [0.0f32; 3];
-                for &(y, height) in &covered[in_row as usize] {
-                    for &(x, width) in &covered[in_column as usize] {
-                        for (light, value) in light.iter_mut().zip(tiles[number][y * squares as usize + x]) {
+                for &(y, height) in ys {
+                    for &(x, width) in xs {
+                        for (light, value) in light.iter_mut().zip(tiles[number][place(windows[number], x, y)]) {
                             *light += value * height * width;
                         }
                     }
@@ -618,7 +681,7 @@ impl Layout {
             });
             pixels.collect::<Vec<_>>()
         });
-        rows.concat()
+        pixels.concat()
     }
 
     /// The pixels of a picture of `size` that show the `length` addresses from `address` and have a neighbor that doesn't:
@@ -691,7 +754,7 @@ fn from_linear(value: f64) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::coloring::{Coloring, Subject, paint};
+    use crate::coloring::{Coloring, FREE, Subject, paint};
     use crate::format::{Chunk, DeviceItem, Flags, Uuid};
     use crate::model::{Checksums, Content, Data, Extent, Group};
 
@@ -718,12 +781,11 @@ mod tests {
         }
     }
 
-    /// A scan of two devices with 64 MiB each. One chunk has the profile `profile` (a bit of `Flags`),
-    /// and one extent in each second 1 MiB of it.
-    fn example(profile: u64) -> Scan {
+    /// A scan of three devices with 64 MiB each. One chunk has the profile `profile` (a bit of `Flags`), a part of
+    /// 16 MiB on each of the first `count` devices, and an extent in every second 1 MiB.
+    fn example(profile: u64, count: u64) -> Scan {
         let devices = [1, 2, 3].map(|id| DeviceItem { id, size: 64 << 20, uuid: Uuid([id as u8; 16]) });
         let chunk = [16 << 20, 32 << 20, 48 << 20].into_iter().find_map(|length| {
-            let count = if profile == 1 << 4 { 2 } else { 3 };
             let chunk = Chunk::new(length, Flags(Flags::DATA | profile), (1..=count).map(|id| (id, id * (5 << 20))).collect())?;
             (chunk.part_length() == 16 << 20).then_some(chunk)
         }).expect("a length fits");
@@ -756,8 +818,8 @@ mod tests {
 
     #[test]
     fn a_place_is_where_its_address_is_found() {
-        for profile in [1 << 3, 1 << 4, 1 << 7] {
-            let scan = example(profile);
+        for (profile, count) in [(1 << 3, 3), (1 << 4, 2), (1 << 7, 3)] {
+            let scan = example(profile, count);
             for space in [Space::Devices, Space::Logical] {
                 let size = (150, 97);
                 let layout = Layout::new(&Frame::new([&scan]), &scan, space, size);
@@ -782,7 +844,7 @@ mod tests {
 
     #[test]
     fn zooming_keeps_what_is_under_the_mouse() {
-        let scan = example(1 << 4);
+        let scan = example(1 << 4, 2);
         let size = (300, 200);
         let layout = Layout::new(&Frame::new([&scan]), &scan, Space::Devices, size);
         let pixel = (77, 58);
@@ -790,7 +852,7 @@ mod tests {
         for _ in 0..4 {
             camera = layout.zoomed(camera, size, pixel, true);
             let (address, _) = layout.addresses_at(camera, size, pixel).expect("an address is there");
-            // Where it was when the whole map was shown; next to that, if the line between tiles got in between.
+            // Where it was when the whole map was shown, or beside that, because a picture begins with a whole pixel.
             let point = layout.find(address).expect("the address is on the map");
             let (x, y) = layout.pixels_of(layout.whole(), size, point).expect("the whole map is shown");
             assert!(x.start.abs_diff(77) <= 1 && y.start.abs_diff(58) <= 1, "{address:?} was at {x:?} {y:?}");
@@ -804,8 +866,9 @@ mod tests {
 
     #[test]
     fn every_byte_of_the_devices_has_a_class() {
-        for profile in [1 << 3, 1 << 4, 1 << 7] {
-            let scan = example(profile);
+        // The last is RAID5 on two devices, with one part for data in each row.
+        for (profile, count) in [(1 << 3, 3), (1 << 4, 2), (1 << 7, 3), (1 << 7, 2)] {
+            let scan = example(profile, count);
             let painting = paint(Coloring::Kind, Subject { scan: &scan, previous: None, usage: 50 });
             let layout = Layout::new(&Frame::new([&scan]), &scan, Space::Devices, (100, 100));
             // In pieces of a sector, a stripe and a bit, and all at once: the sums are the same.
@@ -817,7 +880,7 @@ mod tests {
                     }
                 }
                 // A piece with many stripes is scaled, and each of its classes rounded down.
-                assert!((3 * (64 << 20) - sums.iter().sum::<u64>()) < 100, "profile {profile}, pieces of {piece}");
+                assert!((3 * (64 << 20) - sums.iter().sum::<u64>()) < 100, "profile {profile} on {count}, pieces of {piece}");
                 assert!(sums[usize::from(PARITY)].abs_diff(if profile == 1 << 7 { 16 << 20 } else { 0 }) < 100);
                 assert_eq!(sums[usize::from(SUPERBLOCK)], 3 << 20);
             }
@@ -826,8 +889,8 @@ mod tests {
 
     #[test]
     fn every_address_keeps_its_place_in_another_scan() {
-        let before = example(1 << 3);
-        let mut after = example(1 << 3);
+        let before = example(1 << 3, 3);
+        let mut after = example(1 << 3, 3);
         // The chunk is replaced by one that is elsewhere, and a device grew.
         after.groups[0].start += after.groups[0].chunk.length;
         after.groups[0].chunk.stripes.iter_mut().for_each(|stripe| stripe.1 += 3 << 20);
@@ -838,6 +901,46 @@ mod tests {
             assert_eq!(first.whole(), second.whole());
             assert!(first.find(address).is_some());
             assert_eq!(first.find(address), second.find(address));
+        }
+    }
+
+    #[test]
+    fn chunks_that_took_the_place_of_a_longer_one_have_their_own_tiles() {
+        let before = example(1 << 4, 2);
+        let mut after = example(1 << 4, 2);
+        // One of 16 MiB was at 1 GiB, and now two are there of 4 and 8 MiB.
+        let short = |start: u64, length: u64| Group { start, chunk: Chunk::new(length, Flags(Flags::DATA), vec![(1, start)]).expect("the length fits"), used: 0, extents: Vec::new(), free: vec![(0, (length >> 12) as u32)] };
+        after.groups = vec![short(1 << 30, 4 << 20), short((1 << 30) + (4 << 20), 8 << 20)];
+        let frame = Frame::new([&before, &after]);
+        assert_eq!(frame.ranges, [(1 << 30, 4 << 20), ((1 << 30) + (4 << 20), 12 << 20)]);
+        let painting = paint(Coloring::Kind, Subject { scan: &after, previous: None, usage: 50 });
+        let layout = Layout::new(&frame, &after, Space::Logical, (100, 100));
+        let mut sums = vec![0; painting.classes.len()];
+        for &(start, length) in &frame.ranges {
+            layout.classes_at(&after, &painting, Address::Logical(start), length, |class, bytes| sums[usize::from(class)] += bytes);
+        }
+        assert_eq!((sums[usize::from(FREE)], sums[usize::from(NO_CHUNK)]), (12 << 20, 4 << 20));
+    }
+
+    #[test]
+    fn a_part_of_the_map_looks_the_same_in_a_smaller_picture() {
+        let scan = example(1 << 3, 3);
+        let painting = paint(Coloring::Kind, Subject { scan: &scan, previous: None, usage: 50 });
+        let size = (300, 200);
+        let layout = Layout::new(&Frame::new([&scan]), &scan, Space::Devices, size);
+        let mut camera = layout.whole();
+        for _ in 0..=layout.closest() {
+            let whole = layout.draw(&scan, &painting, camera, size, [1, 2, 3]);
+            // The same middle, with less around it.
+            let small = (100, 60);
+            let part = layout.draw(&scan, &painting, camera, small, [1, 2, 3]);
+            let [origin, small_origin] = [size, small].map(|size| layout.origin(camera, size));
+            let left = (small_origin.0 - origin.0) as usize;
+            let top = (small_origin.1 - origin.1) as usize;
+            for (y, row) in part.chunks(100).enumerate() {
+                assert_eq!(row, &whole[(top + y) * 300 + left..][..100], "row {y} at zoom {}", camera.zoom);
+            }
+            camera = layout.zoomed(camera, size, (150, 100), true);
         }
     }
 
