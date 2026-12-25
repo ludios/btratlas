@@ -141,6 +141,33 @@ Sometimes a program can log or assert to generate interesting observations which
 
 AskUserQuestion: if not requesting permission or what the user saw or did, try to first resolve the decision yourself using the `think-and-decide` skill.
 
+# Project map
+
+btrview shows a btrfs filesystem as a map in the terminal, and keeps its scans. SPEC.md is the design and says why things are as they are; README.md is the user's documentation; ai-notes/ has measurements and what was learned. Change SPEC.md together with what it describes.
+
+- `src/scan.rs`: the scanner. `src/disk.rs` finds and reads devices, `src/format.rs` decodes btrfs's on-disk format, `src/model.rs` is what a scan knows, `src/store.rs` its file, and `src/parallel.rs` spreads work over threads.
+- `src/view.rs`: the viewer and its loop. `src/coloring.rs` puts sectors in classes and has the help on each coloring, `src/map.rs` lays the space out and draws it, `src/panel.rs` writes the panel and the pages, `src/lookup.rs` finds the files that use an extent, `src/row.rs` is a line of text, `src/sixel.rs` encodes images, and `src/terminal.rs` talks to the terminal.
+- `src/image_tests.rs`: tests of whole scans, on images that mkfs.btrfs makes. `src/loop_tests.rs`: tests on filesystems that the kernel mounts, run by `tests/loop`.
+- `tools/colors.py`: searches for the colors in `src/coloring.rs`, and checks them. `tools/demo` and `tools/screenshot`: see `ai-notes/How to try the viewer.md`.
+- `docs/`: the systemd units and the NixOS module that scan every hour, and README's pictures.
+
+A scan never has names of files, and pictures in the repository are never of a real filesystem (the user decided both).
+
+btrview only reads devices, so it is safe to run on any machine, but needs root there. The user's test machine is `root@aclank`, where an hourly timer runs `/var/lib/btrview/btrview scan /`.
+
+The code isn't formatted by rustfmt; don't run `cargo fmt`.
+
+# Before committing
+
+	cargo clippy --all-targets
+	cargo test
+
+If you changed the scanner, the scan file or the lookup of files, also run the tests that need root and loop devices, on a machine for testing (a few seconds):
+
+	tests/loop root@aclank
+
+If the format of the scan file changes, increase its version (`MAGIC` in `src/store.rs`): scans of another version are left out of the viewer.
+
 # Using git safely
 
 **Other sessions may be staging and committing** here, including the files you are changing, and their edits can land between your last check and your commit. So, never use `git add FILE`, `git commit -a`, or `git commit -- FILES`. Instead, in the repository's top directory (elsewhere, a patch can silently miss files):
