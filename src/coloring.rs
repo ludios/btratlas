@@ -130,7 +130,7 @@ impl Coloring {
             ],
             Coloring::Compression => &[
                 "btrfs compresses data in pieces of up to 128 KiB, and keeps the result only if it is at least one sector (usually 4 KiB) shorter. Each piece is an extent of its own.",
-                "With mount options such as compress=zstd, btrfs looks at the start of a file first. If the start doesn't shrink, it marks the file as incompressible and never tries again, even if the rest would shrink. compress-force always tries.",
+                "With a mount option such as compress=zstd, btrfs first counts how often each byte value occurs in the first 128 KiB of what it is going to write as one piece, which can have up to 128 MiB. If they are nearly equally common (about 6.4 bits of entropy per byte or more), it writes the whole piece uncompressed, even if the rest would shrink. If btrfs does try, but a part doesn't shrink, it marks the file, and never tries again for that file. compress-force always tries, for each 128 KiB.",
                 "For extents that aren't compressed, btrview reads a piece of up to 16 KiB and compresses it with zstd, level 3. Such a small piece shrinks less than the 128 KiB that btrfs would compress, so the saving is more likely higher than shown. Each scan samples more extents, as far as its time allows.",
             ],
             Coloring::Entropy => &[
