@@ -382,10 +382,10 @@ impl View {
     }
 
     /// The shown scan, painted. If a scan that this needs can't be read, because it is damaged or was deleted, it is
-    /// dropped, and the one before it takes its place. Fails if there is no other.
+    /// dropped, and the one before it takes its place. Fails if there is no other, or if the user named the scans.
     fn paint(&mut self) -> Result<(Rc<Scan>, Rc<Painting>), String> {
         while let Some((index, error)) = [Some(self.current), self.previous()].into_iter().flatten().find_map(|index| Some((index, self.load(index).err()?))) {
-            if self.entries.len() == 1 {
+            if self.entries.len() == 1 || self.directory.is_none() {
                 return Err(error);
             }
             self.damaged.push(self.entries.remove(index).path);
@@ -1152,6 +1152,10 @@ mod tests {
         assert_eq!((times(&view), view.current), (vec![3, 6], 0));
         view.refresh();
         assert_eq!((times(&view), view.current), (vec![3, 6], 0));
+
+        // If the user named the scans, it is an error.
+        let mut named = View::new(Source { files: vec![path(3), path(4)], directory: None, devices: None }).expect("the outlines can be read");
+        assert!(named.draw((100, 30), Abilities::default(), 9).is_err());
 
         // Without any file that can be read, the last scans stay.
         for time in [3, 4, 6] {
