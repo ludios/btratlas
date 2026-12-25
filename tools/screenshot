@@ -10,7 +10,7 @@ output=$1; size=$2; command=$3; shift 3
 display=$(mktemp)
 # It picks a free number, and writes it to the file once it is ready.
 Xvfb -displayfd 3 -screen 0 1700x1100x24 3>"$display" >/dev/null 2>&1 & server=$!
-trap 'kill $server; rm "$display"' EXIT
+trap 'rm "$display"; kill $server' EXIT
 until [ -s "$display" ]; do kill -0 $server; sleep 0.1; done
 export DISPLAY=:$(cat "$display")
 xterm -ti vt340 -xrm 'XTerm*maxGraphicSize: 4000x4000' -fa 'DejaVu Sans Mono' -fs 11 -bg black -fg gray90 -geometry "$size+0+0" -e sh -c "$command; sleep 30" &
@@ -24,7 +24,7 @@ for step; do
 		up:*)    xdotool mousemove $value click 4;;
 		down:*)  xdotool mousemove $value click 5;;
 		wait:*)  sleep $value;;
-		shot:*)  import -window root "$value";;
+		shot:*)  import -window root "${step#*:}";;
 		*)       echo "there is no step $step" >&2; exit 1;;
 	esac
 	sleep 0.4
