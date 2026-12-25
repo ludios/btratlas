@@ -151,10 +151,4 @@ In the logical space, chunks that only other scans have keep an empty tile, so t
 
 ## Ideas for later
 
-From Astra 6.3 and Gemini 4 Neon, who were asked for ideas on 2026-12-25 (their other ideas are above):
-
-- Which space only a chosen set of snapshots holds on to: the blocks of trees that no other root reaches, and the extents that only leaves among them refer to.
-- How often each place changed its occupant over all scans, and the first scan in which each extent was seen.
-- The kernel's counters in `/sys/fs/btrfs`, stored with each scan: queued discards, automatic reclaim, reservations.
-- The log trees, which have what was synced since the last transaction.
-- How scattered each file is: the jumps between the extents of one file.
+They are in `ai-notes/Ideas for later.md`.
