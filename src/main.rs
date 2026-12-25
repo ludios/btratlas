@@ -93,13 +93,14 @@ fn scans_of(fsid: format::Uuid) -> Result<PathBuf, String> {
 /// or to where the filesystem's scans are kept.
 fn make_scan(paths: &[PathBuf], limit: Duration, output: Option<&Path>) -> Result<(), String> {
     let devices = disk::find_devices(paths)?;
-    let directory = scans_of(disk::Filesystem::open(&devices)?.superblock.fsid)?;
+    let directory = scans_of(disk::superblock(&devices)?.fsid);
     // A scan that can't be read, of an older version perhaps, only means that this one starts anew.
-    let previous = store::list(&directory).pop().and_then(|(_, path)| store::read(&path).inspect_err(|error| eprintln!("btrview: {error}")).ok());
+    let previous = directory.as_ref().ok().and_then(|directory| store::list(directory).pop()).and_then(|(_, path)| store::read(&path).inspect_err(|error| eprintln!("btrview: {error}")).ok());
     let scan = scan::scan(&devices, previous.as_ref(), limit, &|line| eprintln!("{line}"))?;
     if let Some(output) = output {
         return store::write(&scan, output);
     }
+    let directory = directory?;
     // For this user only: what is where on a filesystem is nobody else's business.
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&directory).map_err(|error| format!("can't make {}: {error}", directory.display()))?;
     let path = directory.join(format!("{}.scan", scan.time));
@@ -123,7 +124,7 @@ fn view(paths: &[PathBuf]) -> Result<(), String> {
         view::Source { files: paths.to_vec(), directory: None, devices: None }
     } else {
         let devices = disk::find_devices(paths)?;
-        let directory = scans_of(disk::Filesystem::open(&devices)?.superblock.fsid)?;
+        let directory = scans_of(disk::superblock(&devices)?.fsid)?;
         if store::list(&directory).is_empty() {
             make_scan(paths, Duration::from_secs(5), None)?;
         }

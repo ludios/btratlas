@@ -2,8 +2,11 @@
 //! items of its leaves. Every number on the disk is little-endian. The names of constants are
 //! those of Linux's include/uapi/linux/btrfs_tree.h, without BTRFS_.
 
+use blake2::{Blake2b256, Digest};
+use sha2::Sha256;
 use std::fmt;
 use std::ops::Range;
+use xxhash_rust::xxh64::xxh64;
 
 /// The largest block that a btree can have.
 pub const MAX_NODE_SIZE: usize = 65536;
@@ -150,34 +153,26 @@ pub fn crc32c(bytes: &[u8]) -> u32 {
     !crc
 }
 
-/// How many bytes a checksum of the superblock's `csum_type` has.
+/// How many bytes a checksum of the superblock's `csum_type` has, or None if we don't know that type.
 pub fn checksum_size(kind: u16) -> Option<usize> {
     [4, 8, 32, 32].get(usize::from(kind)).copied()
 }
 
-/// The bytes that `text` has two hexadecimal digits for each of.
-fn from_hex(text: &str) -> Vec<u8> {
-    (0..text.len()).step_by(2).map(|at| u8::from_str_radix(&text[at..at + 2], 16).expect("hexadecimal digits")).collect()
-}
-
-/// The checksum of a sector of zeros, for a superblock's `csum_type` and `sector_size`, as the
-/// checksum tree has it; None if we don't know it.
-pub fn checksum_of_zeros(kind: u16, sector_size: u32) -> Option<Vec<u8>> {
-    match (kind, sector_size) {
-        (0, _) => Some(crc32c(&vec![0; sector_size as usize]).to_le_bytes().to_vec()),
-        // XXH64, SHA-256 and BLAKE2b-256, as xxhsum, sha256sum and b2sum have them.
-        (1, 4096) => Some(0xac869b6f32d8bbdbu64.to_le_bytes().to_vec()),
-        (2, 4096) => Some(from_hex("ad7facb2586fc6e966c004d7d1d16b024f5805ff7cb47c7a85dabd8b48892ca7")),
-        (3, 4096) => Some(from_hex("686ede9288c391e7e05026e56f2f91bfd879987a040ea98445dabc76f55b8e5f")),
-        _ => None,
+/// The checksum of `bytes` as btrfs stores it. `kind` is the superblock's `csum_type`, one that `checksum_size` knows.
+pub fn checksum(kind: u16, bytes: &[u8]) -> Vec<u8> {
+    match kind {
+        0 => crc32c(bytes).to_le_bytes().to_vec(),
+        1 => xxh64(bytes, 0).to_le_bytes().to_vec(),
+        2 => Sha256::digest(bytes).to_vec(),
+        3 => Blake2b256::digest(bytes).to_vec(),
+        _ => unreachable!("a superblock with the checksum type {kind} is refused"),
     }
 }
 
 /// Whether the checksum at the start of `block`, a superblock or a block of a btree, is that of the
-/// rest of it. `kind` is the superblock's `csum_type`: only that of CRC-32C (0) is checked, and any
-/// other passes.
+/// rest of it. `kind` is as for `checksum`.
 fn checksum_matches(block: &[u8], kind: u16) -> bool {
-    kind != 0 || crc32c(&block[32..]) == u32_at(block, 0)
+    block.starts_with(&checksum(kind, &block[32..]))
 }
 
 /// Where a block of a btree is, and what its parent (or the superblock, or a root item) says of it.
@@ -223,6 +218,9 @@ impl Superblock {
             return Err("it has no btrfs superblock".to_string());
         }
         let checksum_type = u16_at(bytes, 196);
+        if checksum_size(checksum_type).is_none() {
+            return Err(format!("its checksums are of a type that btrview doesn't know (csum_type {checksum_type})"));
+        }
         if !checksum_matches(bytes, checksum_type) {
             return Err("its superblock's checksum is wrong".to_string());
         }
@@ -341,7 +339,9 @@ impl Chunk {
         let count = chunk.stripes.len();
         let is_possible = count > chunk.parities() && count.is_multiple_of(chunk.mirrors());
         let fits = |&(_, start): &(u64, u64)| start.checked_add(length).is_some();
-        (is_possible && length > 0 && length.is_multiple_of(chunk.width() * STRIPE) && chunk.stripes.iter().all(fits)).then_some(chunk)
+        // Without stripes, a chunk that btrfs-convert made can end anywhere.
+        let is_whole = || length.is_multiple_of(if chunk.width() == 1 && chunk.parities() == 0 { 4096 } else { chunk.width() * STRIPE });
+        (is_possible && length > 0 && is_whole() && chunk.stripes.iter().all(fits)).then_some(chunk)
     }
 
     /// Decode the chunk item that `data` begins with.

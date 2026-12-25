@@ -1,17 +1,18 @@
 //! Scanning: reading as much of a filesystem's btrees, and of its data, as fits in a time limit.
 
-use crate::disk::{Buffer, Filesystem, Found, Root, Walk};
-use crate::format::{self, Block, Compression, ExtentItem, FileExtent, Key, Pointer, Reference, RegularExtent, RootItem, STRIPE, item, tree, u64_at};
+use crate::disk::{self, Buffer, Filesystem, Found, Root, Walk};
+use crate::format::{self, Block, Chunk, Compression, ExtentItem, FileExtent, Key, Pointer, Reference, RegularExtent, RootItem, STRIPE, item, tree, u64_at};
 use crate::model::{Anatomy, Checksums, Content, Data, Extent, FileFacts, Form, Group, Sample, Scan, Tree};
 use crate::parallel;
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
-use std::hash::{DefaultHasher, Hasher};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use xxhash_rust::xxh64::Xxh64;
 
-/// How often to start again with a newer superblock when the filesystem changed so quickly that a
-/// block which everything else depends on was reused before we read it.
+/// How often to try, each time with a newer superblock, when the filesystem changes so quickly that a
+/// block which everything else depends on is reused before we read it.
 const ATTEMPTS: usize = 5;
 /// How many leaves of all trees are read to tell what leaves are made of. The share of a type of
 /// item that takes half of the bytes is then right to within 3 percentage points or so.
@@ -48,8 +49,8 @@ struct Draft {
     extent: Extent,
     /// The index in `Walk::leaves` of the leaf of a file's tree that refers to it, or NO_LEAF.
     leaf: u32,
-    /// How many references the extent tree counts.
-    counted: u32,
+    /// How many references the extent tree counts; u16::MAX for at least so many.
+    counted: u16,
 }
 
 /// In place of the index of a leaf: there is none, or we don't know which it is.
@@ -72,7 +73,9 @@ struct Places<'a> {
 impl<'a> Places<'a> {
     fn new(filesystem: &'a Filesystem, walk: &'a Walk, trees: &[Tree]) -> Places<'a> {
         let mut addresses: Vec<(u64, u32)> = walk.leaves.iter().enumerate().map(|(index, leaf)| (leaf.pointer.address, index as u32)).collect();
-        addresses.sort_unstable();
+        // Of two leaves at an address, the later one is there (see `Filesystem::walk`).
+        addresses.sort_unstable_by_key(|&(address, index)| (address, Reverse(walk.leaves[index as usize].pointer.generation)));
+        addresses.dedup_by_key(|&mut (address, _)| address);
         let starts = filesystem.chunks.keys().copied().collect();
         // `Extent::owner` has room for no more. Whatever is beyond that isn't told apart.
         let owners = std::iter::once(0).chain(trees.iter().map(|tree| tree.id)).take(usize::from(u16::MAX) + 1).collect();
@@ -121,65 +124,72 @@ impl<'a> Places<'a> {
     }
 
     /// Make a draft of the extent that the item `found` with the key `key` is about, `start` sectors
-    /// into its block group.
+    /// into its block group. References in items of their own have to be added with `add`.
     fn draft(&self, key: Key, found: &ExtentItem, start: u32) -> Draft {
         let superblock = &self.filesystem.superblock;
-        let references = found.inline_references();
-        let (mut owner, mut leaf, mut sharers) = (0, NO_LEAF, found.references);
-        let content = if let Some(level) = found.level {
-            let index = self.leaf_at(key.object);
-            let mut place = 0;
-            if let Some(block) = index.map(|index| &self.walk.leaves[index as usize]).or_else(|| self.nodes.get(&key.object)) {
-                owner = self.owner(block.tree);
-                sharers = u64::from(block.sharers);
-            } else if let Some(&Reference::Tree { root }) = references.first() {
-                owner = self.owner(root);
-            }
-            if let Some(index) = index {
-                let tree = self.walk.leaves_of(self.walk.leaves[index as usize].tree);
-                let first = tree.as_ptr_range().start as usize - self.walk.leaves.as_ptr_range().start as usize;
-                let first = first / size_of::<Found>();
-                place = ((index as usize - first) * 255 / tree.len()) as u8;
-            }
-            Content::Tree { level, place }
-        } else {
-            for (index, &reference) in references.iter().enumerate() {
-                let user = self.user(reference);
-                if index == 0 {
-                    leaf = user.unwrap_or(NO_LEAF);
-                    owner = match reference {
-                        Reference::File { root, .. } => self.owner(root),
-                        _ => user.map_or(0, |user| self.owner(self.walk.leaves[user as usize].tree)),
-                    };
-                }
-                if let (Some(user), Reference::File { count, .. } | Reference::SharedFile { count, .. }) = (user, reference) {
-                    // The extent tree counts each reference once, though the snapshots that share the
-                    // leaf all have it.
-                    sharers += u64::from(count) * u64::from(self.walk.leaves[user as usize].sharers - 1);
-                }
-            }
-            Content::Data(Data::default())
-        };
-        let length = if found.level.is_some() { u64::from(superblock.node_size) } else { key.offset };
+        let counted = found.references.try_into().unwrap_or(u16::MAX);
         let extent = Extent {
             start,
-            length: (length / u64::from(superblock.sector_size)) as u32,
+            length: ((if found.level.is_some() { u64::from(superblock.node_size) } else { key.offset }) / u64::from(superblock.sector_size)) as u32,
             generation: found.generation.try_into().unwrap_or(u32::MAX),
-            references: sharers.try_into().unwrap_or(u16::MAX),
-            owner,
-            content,
+            references: counted,
+            owner: 0,
+            content: Content::Data(Data::default()),
         };
-        Draft { extent, leaf, counted: found.references.try_into().unwrap_or(u32::MAX) }
+        let mut draft = Draft { extent, leaf: NO_LEAF, counted };
+        let references = found.inline_references();
+        let Some(level) = found.level else {
+            references.into_iter().for_each(|reference| self.add(&mut draft, reference));
+            return draft;
+        };
+        let index = self.leaf_at(key.object);
+        let mut place = 0;
+        if let Some(block) = index.map(|index| &self.walk.leaves[index as usize]).or_else(|| self.nodes.get(&key.object)) {
+            draft.extent.owner = self.owner(block.tree);
+            draft.extent.references = block.sharers.try_into().unwrap_or(u16::MAX);
+        } else if let Some(&Reference::Tree { root }) = references.first() {
+            draft.extent.owner = self.owner(root);
+        }
+        if let Some(index) = index {
+            let tree = self.walk.leaves[index as usize].tree;
+            let first = self.walk.leaves.partition_point(|leaf| leaf.tree < tree);
+            place = ((index as usize - first) * 255 / self.walk.leaves_of(tree).len()) as u8;
+        }
+        draft.extent.content = Content::Tree { level, place };
+        draft
+    }
+
+    /// Add to `draft`, of an extent of data, what `reference`, one of those to it, tells: its owner and the leaf that
+    /// refers to it, unless an earlier one did, and how many trees share that leaf.
+    fn add(&self, draft: &mut Draft, reference: Reference) {
+        let user = self.user(reference);
+        if draft.extent.owner == 0 {
+            draft.extent.owner = match reference {
+                Reference::File { root, .. } => self.owner(root),
+                _ => user.map_or(0, |user| self.owner(self.walk.leaves[user as usize].tree)),
+            };
+        }
+        if draft.leaf == NO_LEAF {
+            draft.leaf = user.unwrap_or(NO_LEAF);
+        }
+        if let (Some(user), Reference::File { count, .. } | Reference::SharedFile { count, .. }) = (user, reference) {
+            // The extent tree counts each reference once, though the snapshots that share the leaf all have it.
+            let more = u64::from(count) * u64::from(self.walk.leaves[user as usize].sharers - 1);
+            draft.extent.references = draft.extent.references.saturating_add(more.try_into().unwrap_or(u16::MAX));
+        }
     }
 }
 
-/// An order in which to read `leaves` so that wherever a deadline ends it, what was read is
-/// a random sample; but in which each few thousand are read in the order of their addresses,
-/// which is faster.
+/// Put `leaves` in an order in which to read them so that wherever a deadline ends it, what was read is nearly a random
+/// sample; but in which the leaves of each part are in the order of their addresses, which is faster. The parts get
+/// longer, so that the last one, of which only the lowest addresses may be read, has little of the whole.
 fn spread(leaves: &mut [Pointer], random: &mut Random) {
     random.shuffle(leaves);
-    for part in leaves.chunks_mut(8192) {
-        part.sort_unstable_by_key(|pointer| pointer.address);
+    let mut start = 0;
+    while start < leaves.len() {
+        let end = leaves.len().min(start + (start / 8).max(64));
+        leaves[start..end].sort_unstable_by_key(|pointer| pointer.address);
+        start = end;
     }
 }
 
@@ -239,16 +249,21 @@ fn read_free(places: &Places) -> Result<Vec<Vec<(u32, u32)>>, String> {
     Ok(free)
 }
 
-/// The ranges between the extents of a block group, as `Group::free` has them. `extents` are all of
-/// its extents, and `sectors` is how many sectors it has.
-fn gaps(extents: &[Draft], sectors: u32) -> Vec<(u32, u32)> {
+/// The free ranges of the block group with the chunk `chunk`, as `Group::free` has them: what is neither in `extents`, all
+/// of its extents, nor kept for superblocks. `sector` is how many bytes a sector has.
+fn gaps(extents: &[Draft], chunk: &Chunk, sector: u64) -> Vec<(u32, u32)> {
+    let kept = chunk.kept().into_iter().map(|range| ((range.start / sector) as u32, (range.end / sector) as u32));
+    let mut taken: Vec<(u32, u32)> = extents.iter().map(|draft| (draft.extent.start, draft.extent.start + draft.extent.length)).chain(kept).collect();
+    taken.sort_unstable();
+    let sectors = (chunk.length / sector) as u32;
+    taken.push((sectors, sectors));
     let mut free = Vec::new();
     let mut end = 0;
-    for (start, length) in extents.iter().map(|draft| (draft.extent.start, draft.extent.length)).chain([(sectors, 0)]) {
+    for (start, after) in taken {
         if start > end {
             free.push((end, start - end));
         }
-        end = start + length;
+        end = end.max(after);
     }
     free
 }
@@ -260,20 +275,39 @@ fn read_extents(places: &Places, random: &mut Random, deadline: Option<Instant>)
     spread(&mut pointers, random);
     let leaves = places.filesystem.read_blocks(&pointers, deadline, |block| {
         let mut drafts = Vec::new();
-        for (key, data) in block.items().filter(|(key, _)| matches!(key.kind, item::EXTENT | item::METADATA)) {
-            if let (Some(found), Some((group, start))) = (ExtentItem::decode(key, data), places.group_of(key.object)) {
-                drafts.push((group as u32, places.draft(key, &found, start)));
+        // References that have items of their own, which can be in the leaf after that of their extent.
+        let mut references = Vec::new();
+        for (key, data) in block.items() {
+            let Some((group, start)) = places.group_of(key.object) else {
+                continue;
+            };
+            if matches!(key.kind, item::EXTENT | item::METADATA) {
+                drafts.extend(ExtentItem::decode(key, data).map(|found| (group as u32, places.draft(key, &found, start))));
+            } else if let Some(reference) = Reference::decode(key.kind, key.offset, data) {
+                references.push((group as u32, start, reference));
             }
         }
-        drafts
+        (drafts, references)
     });
-    let mut read: Vec<Vec<(u32, Draft)>> = leaves.into_iter().flatten().collect();
+    let mut read: Vec<_> = leaves.into_iter().flatten().collect();
     let count = read.len();
-    read.sort_unstable_by_key(|drafts| drafts.first().map(|(group, draft)| (*group, draft.extent.start)));
+    read.sort_unstable_by_key(|(drafts, _)| drafts.first().map(|(group, draft)| (*group, draft.extent.start)));
     let mut groups = vec![Vec::new(); places.starts.len()];
-    for (group, draft) in read.into_iter().flatten() {
-        groups[group as usize].push(draft);
+    let mut others = vec![Vec::new(); places.starts.len()];
+    for (drafts, references) in read {
+        drafts.into_iter().for_each(|(group, draft)| groups[group as usize].push(draft));
+        references.into_iter().for_each(|(group, start, reference)| others[group as usize].push((start, reference)));
     }
+    let shared = share(&mut groups);
+    parallel::map(shared.len(), None, || (), |_, index| {
+        let mut drafts = shared[index].lock().unwrap();
+        for &(start, reference) in &others[index] {
+            if let Ok(index) = drafts.binary_search_by_key(&start, |draft| draft.extent.start) && matches!(drafts[index].extent.content, Content::Data(_)) {
+                places.add(&mut drafts[index], reference);
+            }
+        }
+    });
+    drop(shared);
     (groups, count)
 }
 
@@ -284,72 +318,114 @@ fn share(groups: &mut [Vec<Draft>]) -> Shared<'_> {
     groups.iter_mut().map(Mutex::new).collect()
 }
 
-/// Read the checksum tree, one block group after the other, until `deadline`, for what checksums tell
+/// A checksum of a sector that is shorter than this matches that of another sector too often among the
+/// millions that a disk has, so copies of extents with fewer bytes of checksums aren't looked for.
+const ENOUGH: usize = 8;
+
+/// What the checksums of an extent's sectors tell.
+struct Sums {
+    /// How many sectors have a checksum, and how many of those have that of a sector of zeros.
+    count: u32,
+    zeros: u32,
+    hash: Xxh64,
+}
+
+impl Sums {
+    fn new() -> Sums {
+        Sums { count: 0, zeros: 0, hash: Xxh64::new(0) }
+    }
+
+    /// Add the checksums `sums` of the next sectors. `zero` is that of a sector of zeros.
+    fn add(&mut self, sums: &[u8], zero: &[u8]) {
+        self.count += (sums.len() / zero.len()) as u32;
+        self.zeros += sums.chunks_exact(zero.len()).filter(|&sum| sum == zero).count() as u32;
+        self.hash.update(sums);
+    }
+
+    /// Give `extent` what was found. Returns the hash of its checksums if there are enough to look for copies. `size` is
+    /// how many bytes a checksum has.
+    fn finish(self, extent: &mut Extent, size: usize) -> Option<u64> {
+        let Content::Data(data) = &mut extent.content else {
+            return None;
+        };
+        data.checksums = match self.count {
+            0 => Checksums::None,
+            count if count == extent.length => Checksums::All,
+            _ => Checksums::Some,
+        };
+        data.zero_sectors = self.zeros.try_into().unwrap_or(u16::MAX);
+        (data.checksums == Checksums::All && self.count as usize * size >= ENOUGH).then(|| self.hash.digest())
+    }
+}
+
+/// Read the checksum tree, for one block group on each thread, until `deadline`, for what checksums tell
 /// of data without reading it. Returns how many block groups with data there are, and how many
 /// it got to.
 fn read_checksums(places: &Places, groups: &mut [Vec<Draft>], random: &mut Random, deadline: Instant) -> (usize, usize) {
-    /// A checksum of a sector that is shorter than this matches that of another sector too often
-    /// among the millions that a disk has, so copies of extents with fewer bytes of checksums
-    /// aren't looked for.
-    const ENOUGH: usize = 8;
     let superblock = &places.filesystem.superblock;
     let sector = u64::from(superblock.sector_size);
-    let size = format::checksum_size(superblock.checksum_type).expect("the superblock was accepted with this type");
-    let zeros = format::checksum_of_zeros(superblock.checksum_type, superblock.sector_size);
+    let zero = format::checksum(superblock.checksum_type, &vec![0; sector as usize]);
+    let size = zero.len();
     let chunks: Vec<_> = places.filesystem.chunks.iter().collect();
     let mut order: Vec<usize> = (0..chunks.len()).filter(|&index| chunks[index].1.flags.has(format::Flags::DATA)).collect();
     random.shuffle(&mut order);
     let shared = share(groups);
+    let sum_key = |offset: u64| Key { object: format::CHECKSUMS, kind: item::EXTENT_CSUM, offset };
     // For each group, the hashes of its extents' checksums, each with the index of the extent.
     let hashes = parallel::map(order.len(), Some(deadline), Buffer::new, |buffer, index| {
         let group = order[index];
         let (&start, chunk) = chunks[group];
-        let sectors = (chunk.length / sector) as usize;
-        let mut sums = vec![0u8; sectors * size];
-        let mut has_sum = vec![false; sectors];
-        let first = places.leaf_with(tree::CSUM, Key { object: format::CHECKSUMS, kind: item::EXTENT_CSUM, offset: start });
-        for leaf in places.walk.leaves.iter().skip(first.map_or(usize::MAX, |first| first as usize)) {
-            if leaf.tree != tree::CSUM || leaf.key.offset >= start + chunk.length && leaf.key.object == format::CHECKSUMS {
-                break;
-            }
+        let mut drafts = shared[group].lock().unwrap();
+        let mut hashes = Vec::new();
+        // The extent that the next checksum may be of, and what those before it told.
+        let mut next = 0;
+        let mut sums = Sums::new();
+        let mut is_complete = true;
+        let leaves = places.walk.leaves_of(tree::CSUM);
+        // The first leaf of the tree may begin after the chunk.
+        let first = leaves.partition_point(|leaf| leaf.key <= sum_key(start)).saturating_sub(1);
+        for leaf in leaves[first..].iter().take_while(|leaf| leaf.key < sum_key(start + chunk.length)) {
             let result = places.filesystem.read(leaf.pointer.address, superblock.node_size as usize, buffer, |bytes| {
                 let block = Block::check(bytes, leaf.pointer, superblock)?;
                 for (key, data) in block.items().filter(|(key, _)| key.kind == item::EXTENT_CSUM) {
-                    for (number, sum) in data.chunks_exact(size).enumerate() {
-                        let address = key.offset + number as u64 * sector;
-                        if (start..start + chunk.length).contains(&address) {
-                            let at = ((address - start) / sector) as usize;
-                            sums[at * size..][..size].copy_from_slice(sum);
-                            has_sum[at] = true;
+                    // In sectors: what the item has checksums of.
+                    let from = key.offset / sector;
+                    let to = from + (data.len() / size) as u64;
+                    while let Some(Draft { extent, .. }) = drafts.get_mut(next) {
+                        let begin = start / sector + u64::from(extent.start);
+                        let end = begin + u64::from(extent.length);
+                        let both = (begin.max(from) - from) as usize..(end.min(to).max(from) - from) as usize;
+                        if !both.is_empty() {
+                            sums.add(&data[both.start * size..both.end * size], &zero);
                         }
+                        if end > to {
+                            break;
+                        }
+                        let hash = std::mem::replace(&mut sums, Sums::new()).finish(extent, size);
+                        hashes.extend(hash.map(|hash| (hash, group as u32, next as u32)));
+                        next += 1;
                     }
                 }
                 Ok(())
             });
-            if result.is_err() {
-                return None;
+            if result.is_err() || Instant::now() >= deadline {
+                is_complete = false;
+                break;
             }
         }
-        let mut hashes = Vec::new();
-        for (index, draft) in shared[group].lock().unwrap().iter_mut().enumerate() {
-            let range = draft.extent.start as usize..(draft.extent.start + draft.extent.length) as usize;
-            let Content::Data(data) = &mut draft.extent.content else {
-                continue;
-            };
-            let count = has_sum[range.clone()].iter().filter(|&&has_sum| has_sum).count();
-            data.checksums = match count {
-                0 => Checksums::None,
-                _ if count == range.len() => Checksums::All,
-                _ => Checksums::Some,
-            };
-            let own = &sums[range.start * size..range.end * size];
-            let zero_sectors = own.chunks_exact(size).zip(&has_sum[range]).filter(|&(sum, &has_sum)| has_sum && Some(sum) == zeros.as_deref()).count();
-            data.zero_sectors = zero_sectors.try_into().unwrap_or(u16::MAX);
-            if data.checksums == Checksums::All && own.len() >= ENOUGH {
-                let mut hasher = DefaultHasher::new();
-                hasher.write(own);
-                hashes.push((hasher.finish(), group as u32, index as u32));
+        if !is_complete {
+            // As if it hadn't begun.
+            for Draft { extent, .. } in &mut drafts[..next] {
+                if let Content::Data(data) = &mut extent.content {
+                    data.checksums = Checksums::Unknown;
+                    data.zero_sectors = 0;
+                }
             }
+            return None;
+        }
+        for (index, Draft { extent, .. }) in drafts.iter_mut().enumerate().skip(next) {
+            let hash = std::mem::replace(&mut sums, Sums::new()).finish(extent, size);
+            hashes.extend(hash.map(|hash| (hash, group as u32, index as u32)));
         }
         Some(hashes)
     });
@@ -381,10 +457,9 @@ struct Seen {
     /// As in `Extent`.
     start: u32,
     length: u32,
-    /// `dead_sectors` is right if the extent has no other references than those in the leaf.
+    /// `dead_sectors` is what would be dead if the extent had no other references than those in the leaf, which
+    /// are how many `counted` is.
     facts: FileFacts,
-    /// How many of the extent's references the leaf has.
-    references: u32,
 }
 
 /// The generation in which one of the inodes in `leaf` was created, and when: the last one's, as
@@ -423,8 +498,9 @@ fn seen_in(block: Block, places: &Places) -> Vec<Seen> {
             form,
             ram_sectors: (first.ram_size / sector) as u32,
             dead_sectors: Some((first.ram_size.saturating_sub(used) / sector).try_into().unwrap_or(u16::MAX)),
+            counted: parts.len().try_into().unwrap_or(u16::MAX),
         };
-        seen.push(Seen { group: group as u32, start, length: (first.length / sector) as u32, facts, references: parts.len() as u32 });
+        seen.push(Seen { group: group as u32, start, length: (first.length / sector) as u32, facts });
     }
     seen
 }
@@ -442,8 +518,9 @@ fn read_files(places: &Places, groups: &mut [Vec<Draft>], previous: u64, clock: 
         if let Some(facts) = &mut data.file && has_changed {
             // The file may have stopped using a part of the extent.
             facts.dead_sectors = None;
+            facts.counted = 0;
         }
-        wanted[draft.leaf as usize] |= data.file.is_none() || has_changed;
+        wanted[draft.leaf as usize] |= data.file.is_none_or(|facts| facts.counted != draft.counted);
     }
     let mut pointers: Vec<Pointer> = places.walk.leaves.iter().zip(wanted).filter(|(_, wanted)| *wanted).map(|(leaf, _)| leaf.pointer).collect();
     spread(&mut pointers, random);
@@ -466,9 +543,14 @@ fn read_files(places: &Places, groups: &mut [Vec<Draft>], previous: u64, clock: 
             };
             let draft = &mut drafts[index];
             if let Content::Data(data) = &mut draft.extent.content && draft.extent.length == seen.length {
-                // If another leaf has all of the references, this one was read in another state.
-                let dead_sectors = seen.facts.dead_sectors.filter(|_| seen.references == draft.counted);
-                data.file = Some(FileFacts { dead_sectors, ..seen.facts });
+                // A leaf that has all references, or uses all of the extent, tells how much is dead. Otherwise, what
+                // another leaf told is still right.
+                let is_known = seen.facts.counted == draft.counted || seen.facts.dead_sectors == Some(0);
+                let dead_sectors = if is_known { seen.facts.dead_sectors } else { data.file.and_then(|facts| facts.dead_sectors) };
+                // One leaf can have a part that was written to, and another a part that wasn't. (Nothing that was
+                // preallocated is taken over from an earlier scan.)
+                let form = if data.file.is_some_and(|facts| facts.form == Form::Preallocated) { Form::Preallocated } else { seen.facts.form };
+                data.file = Some(FileFacts { form, dead_sectors, counted: draft.counted, ..seen.facts });
             }
         }
     });
@@ -486,7 +568,7 @@ fn recall(groups: &mut [Vec<Draft>], places: &Places, previous: &Scan) {
             return;
         };
         let mut old = old.extents.iter().peekable();
-        for Draft { extent, .. } in shared[index].lock().unwrap().iter_mut() {
+        for Draft { extent, counted, .. } in shared[index].lock().unwrap().iter_mut() {
             while old.next_if(|old| old.start < extent.start).is_some() {}
             let Some(old) = old.peek().filter(|old| (old.start, old.length, old.generation) == (extent.start, extent.length, extent.generation)) else {
                 continue;
@@ -494,7 +576,7 @@ fn recall(groups: &mut [Vec<Draft>], places: &Places, previous: &Scan) {
             if let (Content::Data(data), Content::Data(old_data)) = (&mut extent.content, old.content) {
                 // Preallocated space may have been written to.
                 data.file = old_data.file.filter(|facts| facts.form != Form::Preallocated);
-                if let Some(facts) = &mut data.file && old.references != extent.references {
+                if let Some(facts) = &mut data.file && facts.counted != *counted {
                     facts.dead_sectors = None;
                 }
                 data.sample = old_data.sample.filter(|_| old_data.checksums == Checksums::All);
@@ -568,14 +650,14 @@ fn read_samples(places: &Places, groups: &mut [Vec<Draft>], random: &mut Random,
 /// How many items there are of each type, and how many bytes they have.
 type Items = BTreeMap<u8, (u64, u64)>;
 
-/// Read a random sample of all trees' leaves, to tell what they are made of, and add the times that
-/// it finds to `clock`.
-fn read_anatomy(filesystem: &Filesystem, walk: &Walk, clock: &mut Vec<(u64, u64)>, random: &mut Random) -> Vec<Anatomy> {
-    let mut chosen: Vec<usize> = if walk.leaves.len() <= ANATOMY_LEAVES { (0..walk.leaves.len()).collect() } else { (0..ANATOMY_LEAVES).map(|_| random.below(walk.leaves.len())).collect() };
-    chosen.sort_unstable();
-    chosen.dedup();
+/// Read a random sample of all trees' leaves, until `deadline`, to tell what they are made of, and add the times
+/// that it finds to `clock`.
+fn read_anatomy(filesystem: &Filesystem, walk: &Walk, clock: &mut Vec<(u64, u64)>, random: &mut Random, deadline: Instant) -> Vec<Anatomy> {
+    let mut chosen: Vec<usize> = (0..walk.leaves.len()).collect();
+    random.shuffle(&mut chosen);
+    chosen.truncate(ANATOMY_LEAVES);
     let pointers: Vec<Pointer> = chosen.iter().map(|&index| walk.leaves[index].pointer).collect();
-    let leaves = filesystem.read_blocks(&pointers, None, |block| {
+    let leaves = filesystem.read_blocks(&pointers, Some(deadline), |block| {
         let mut items = Items::new();
         for (key, data) in block.items() {
             let entry = items.entry(key.kind).or_default();
@@ -605,7 +687,7 @@ fn read_anatomy(filesystem: &Filesystem, walk: &Walk, clock: &mut Vec<(u64, u64)
 }
 
 /// Make `Scan::clock` of `pairs`, which are generations and times in no order, some of them wrong
-/// (from before a clock was set). `now` is the scan's generation and time.
+/// (from before a clock was set). `now` is the scan's generation, and when it was written at the latest.
 fn make_clock(mut pairs: Vec<(u64, u64)>, now: (u64, u64)) -> Vec<(u64, u64)> {
     pairs.retain(|&(generation, time)| generation > 0 && generation < now.0 && time > 0 && time <= now.1);
     pairs.sort_unstable();
@@ -699,8 +781,7 @@ fn attempt(paths: &[PathBuf], previous: Option<&Scan>, limit: Duration, tell: &d
         if !all_extents {
             return Err("the extent tree changed while it was read, and without a free space tree all of it is needed".to_string());
         }
-        let sectors = filesystem.chunks.values().map(|chunk| (chunk.length / u64::from(superblock.sector_size)) as u32);
-        free = Some(groups.iter().zip(sectors).map(|(extents, sectors)| gaps(extents, sectors)).collect());
+        free = Some(groups.iter().zip(filesystem.chunks.values()).map(|(extents, chunk)| gaps(extents, chunk, u64::from(superblock.sector_size))).collect());
     }
     tell(format!("{} extents, in {read} of {leaves} leaves of the extent tree", groups.iter().map(Vec::len).sum::<usize>()));
     if let Some(previous) = previous {
@@ -708,10 +789,10 @@ fn attempt(paths: &[PathBuf], previous: Option<&Scan>, limit: Duration, tell: &d
     }
     let (wanted, read) = read_checksums(&places, &mut groups, &mut random, begun + limit * 6 / 10);
     tell(format!("the checksums of {read} of {wanted} chunks with data"));
-    let anatomy = read_anatomy(&filesystem, &walk, &mut clock, &mut random);
     let known = previous.map_or(0, |previous| previous.generation);
-    let (wanted, read) = read_files(&places, &mut groups, known, &mut clock, &mut random, begun + limit * 8 / 10);
+    let (wanted, read) = read_files(&places, &mut groups, known, &mut clock, &mut random, begun + limit * 3 / 4);
     tell(format!("compression, in {read} of {wanted} leaves of files' trees"));
+    let anatomy = read_anatomy(&filesystem, &walk, &mut clock, &mut random, begun + limit * 8 / 10);
     let (wanted, read) = read_samples(&places, &mut groups, &mut random, begun + limit);
     tell(format!("a piece of the data of {read} of {wanted} extents that aren't compressed"));
 
@@ -725,6 +806,8 @@ fn attempt(paths: &[PathBuf], previous: Option<&Scan>, limit: Duration, tell: &d
         tell(format!("in {wrong} chunks, the extents and the free space don't add up: please report this as a bug, or check the filesystem"));
     }
     let owners = places.owners;
+    // If nothing was written since the last scan, its generation is as old as that scan knew.
+    let written = previous.filter(|previous| previous.generation == superblock.generation).and_then(|previous| previous.clock.last()).map_or(time, |&(_, written)| written.min(time));
     Ok(Scan {
         time,
         fsid: superblock.fsid,
@@ -738,7 +821,7 @@ fn attempt(paths: &[PathBuf], previous: Option<&Scan>, limit: Duration, tell: &d
         owners,
         trees,
         anatomy,
-        clock: make_clock(clock, (superblock.generation, time)),
+        clock: make_clock(clock, (superblock.generation, written)),
     })
 }
 
@@ -746,13 +829,20 @@ fn attempt(paths: &[PathBuf], previous: Option<&Scan>, limit: Duration, tell: &d
 /// takes to read what is always read, if that is longer. `previous` is an earlier scan, from which
 /// it takes what can't have changed. Calls `tell` with a line about each step.
 pub fn scan(paths: &[PathBuf], previous: Option<&Scan>, limit: Duration, tell: &dyn Fn(String)) -> Result<Scan, String> {
-    let mut result = attempt(paths, previous, limit, tell);
-    for _ in 1..ATTEMPTS {
+    let mut generation = disk::superblock(paths)?.generation;
+    let mut attempts = 1;
+    loop {
+        let result = attempt(paths, previous, limit, tell);
         let Err(error) = &result else {
-            break;
+            return result;
         };
-        tell(format!("starting again: {error}"));
-        result = attempt(paths, previous, limit, tell);
+        // A block is only reused after a newer superblock was written. Without one, trying again would end the same.
+        let newer = disk::superblock(paths)?.generation;
+        if newer == generation || attempts == ATTEMPTS {
+            return result;
+        }
+        tell(format!("starting again, because the filesystem changed: {error}"));
+        generation = newer;
+        attempts += 1;
     }
-    result
 }

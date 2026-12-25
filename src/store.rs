@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// What a scan file begins with. The last byte is the version of the format.
-const MAGIC: [u8; 8] = *b"btrview\x01";
+const MAGIC: [u8; 8] = *b"btrview\x02";
 /// The most that a compressed part can have when not compressed, so that a damaged file can't take
 /// all memory. A block group of 10 GiB in extents of 4 KiB has less.
 const MOST: usize = 256 << 20;
@@ -63,12 +63,15 @@ impl<'a> Reader<'a> {
         for shift in (0..64).step_by(7) {
             let (&byte, rest) = self.0.split_first().ok_or("it is cut short")?;
             self.0 = rest;
+            if shift == 63 && byte > 1 {
+                break;
+            }
             number |= u64::from(byte & 0x7f) << shift;
             if byte < 0x80 {
                 return Ok(number);
             }
         }
-        Err("a number is too long")
+        Err("a number is too large")
     }
 
     /// Read a number that has to fit in the type that it is for.
@@ -124,18 +127,19 @@ struct Columns {
     /// Of data that has them.
     ram: Writer,
     dead: Writer,
+    counted: Writer,
     entropy: Writer,
     squeezed: Writer,
     zeros: Writer,
 }
 
 impl Columns {
-    fn all(&self) -> [&Writer; 13] {
-        [&self.gap, &self.length, &self.generation, &self.references, &self.owner, &self.flags, &self.level, &self.place, &self.ram, &self.dead, &self.entropy, &self.squeezed, &self.zeros]
+    fn all(&self) -> [&Writer; 14] {
+        [&self.gap, &self.length, &self.generation, &self.references, &self.owner, &self.flags, &self.level, &self.place, &self.ram, &self.dead, &self.counted, &self.entropy, &self.squeezed, &self.zeros]
     }
 }
 
-/// The bits of `Columns::flags`, which is 0 for a block of a btree. Above them is the form of the data.
+/// The bits of `Columns::flags`, which is 0 for a block of a btree.
 const IS_DATA: u16 = 1;
 const HAS_FILE: u16 = 1 << 1;
 /// The data has another size when not compressed than on the disk.
@@ -144,9 +148,11 @@ const HAS_DEAD: u16 = 1 << 3;
 const HAS_SAMPLE: u16 = 1 << 4;
 const HAS_ZEROS: u16 = 1 << 5;
 const IS_COPY: u16 = 1 << 6;
-/// Where the `Checksums` begin, which take 2 bits, and the form.
-const CHECKSUMS: u16 = 7;
-const FORM: u16 = 9;
+/// `FileFacts::counted` isn't the same as `Extent::references`.
+const HAS_COUNTED: u16 = 1 << 7;
+/// Where the `Checksums` begin, which take 2 bits, and the form above them.
+const CHECKSUMS: u16 = 8;
+const FORM: u16 = 10;
 
 const ALL_CHECKSUMS: [Checksums; 4] = [Checksums::Unknown, Checksums::None, Checksums::Some, Checksums::All];
 
@@ -184,6 +190,10 @@ fn encode_group(group: &Group) -> Vec<u8> {
                     if let Some(dead) = file.dead_sectors {
                         flags |= HAS_DEAD;
                         columns.dead.number(dead);
+                    }
+                    if file.counted != extent.references {
+                        flags |= HAS_COUNTED;
+                        columns.counted.number(file.counted);
                     }
                 }
                 if let Some(sample) = data.sample {
@@ -236,7 +246,7 @@ fn decode_group(bytes: &[u8], group: &mut Group, sector_size: u32, owners: usize
     for _ in Columns::default().all() {
         columns.push(Reader(all.bytes()?));
     }
-    let [gaps, lengths, generations, references, tree_owners, flags, levels, places, ram, dead, entropy, squeezed, zeros] = &mut columns[..] else {
+    let [gaps, lengths, generations, references, tree_owners, flags, levels, places, ram, dead, counted, entropy, squeezed, zeros] = &mut columns[..] else {
         unreachable!("there are as many columns as in Columns::all");
     };
     if count > gaps.0.len() {
@@ -250,6 +260,7 @@ fn decode_group(bytes: &[u8], group: &mut Group, sector_size: u32, owners: usize
         end = after;
         generation = generations.change(generation)?;
         let flags: u16 = flags.small()?;
+        let references = references.small()?;
         let content = if flags & IS_DATA == 0 {
             Content::Tree { level: levels.small()?, place: places.small()? }
         } else {
@@ -259,7 +270,9 @@ fn decode_group(bytes: &[u8], group: &mut Group, sector_size: u32, owners: usize
                     Some(compression) => Form::Written(*Compression::ALL.get(compression).ok_or("a compression is unknown")?),
                 };
                 let ram_sectors = if flags & HAS_RAM != 0 { ram.small()? } else { after - start };
-                Some(FileFacts { form, ram_sectors, dead_sectors: if flags & HAS_DEAD != 0 { Some(dead.small()?) } else { None } })
+                let dead_sectors = if flags & HAS_DEAD != 0 { Some(dead.small()?) } else { None };
+                let counted = if flags & HAS_COUNTED != 0 { counted.small()? } else { references };
+                Some(FileFacts { form, ram_sectors, dead_sectors, counted })
             } else {
                 None
             };
@@ -276,7 +289,7 @@ fn decode_group(bytes: &[u8], group: &mut Group, sector_size: u32, owners: usize
             return Err("an extent is of an unknown tree");
         }
         let generation = generation.try_into().map_err(|_| "a generation is too large")?;
-        group.extents.push(Extent { start, length: after - start, generation, references: references.small()?, owner, content });
+        group.extents.push(Extent { start, length: after - start, generation, references, owner, content });
     }
     let mut end = 0;
     group.free = all.list(|all| {
@@ -361,15 +374,19 @@ fn decode_outline(bytes: &[u8]) -> Damaged<(Scan, Vec<usize>)> {
     let owners = all.list(Reader::number)?;
     let trees = all.list(|all| Ok(Tree { id: all.number()?, level: all.small()?, generation: all.number()?, nodes: all.number()?, leaves: all.number()?, followed: all.number()? }))?;
     let anatomy = all.list(|all| {
-        let (tree, leaves, used) = (all.number()?, all.number()?, all.number()?);
-        Ok(Anatomy { tree, leaves, used, items: all.list(|all| Ok((all.small()?, all.number()?, all.number()?)))? })
+        Ok(Anatomy { tree: all.number()?, leaves: all.number()?, used: all.number()?, items: all.list(|all| Ok((all.small()?, all.number()?, all.number()?)))? })
     })?;
     let clock = all.list(|all| Ok((all.number()?, all.number()?)))?;
+    if !clock.is_sorted_by(|earlier, later| earlier.0 < later.0 && earlier.1 <= later.1) {
+        return Err("its times don't rise");
+    }
     let mut lengths = Vec::new();
     let mut end = 0;
     let groups = all.list(|all| {
         lengths.push(all.small()?);
-        let (start, used, length) = (all.number()?, all.number()?, all.number()?);
+        let start = all.number()?;
+        let used = all.number()?;
+        let length = all.number()?;
         let flags = Flags(all.number()?);
         let stripes = all.list(|all| Ok((all.number()?, all.number()?)))?;
         let chunk = Chunk::new(length, flags, stripes).ok_or("a chunk is impossible")?;
@@ -433,8 +450,8 @@ pub fn read_outline(path: &Path) -> Result<Scan, String> {
     let mut bytes = Vec::new();
     // Most outlines are smaller than this; the rest of a larger one is read next.
     Read::take(&mut file, 256 << 10).read_to_end(&mut bytes).map_err(explain)?;
-    if let Some(length) = bytes.get(8..16) {
-        let length = u64::from_le_bytes(length.try_into().unwrap());
+    if let Some(length) = bytes.get(8..16).filter(|_| bytes.starts_with(&MAGIC)) {
+        let length = u64::from_le_bytes(length.try_into().unwrap()).min(MOST as u64);
         let missing = length.saturating_add(16).saturating_sub(bytes.len() as u64);
         file.take(missing).read_to_end(&mut bytes).map_err(explain)?;
     }
@@ -442,13 +459,22 @@ pub fn read_outline(path: &Path) -> Result<Scan, String> {
     outline.map(|(scan, _)| scan).map_err(|error| format!("{}: {error}", path.display()))
 }
 
-/// Write `scan` to the file `path`, which only the user (root) can read. A reader never sees a part
-/// of it.
+/// Write `scan` to the file `path`, which only its owner can read. A reader never sees a part of it, unless `path` is
+/// something else than a file, such as a pipe.
 pub fn write(scan: &Scan, path: &Path) -> Result<(), String> {
     let explain = |error| format!("can't write {}: {error}", path.display());
-    let partial = path.with_extension("partial");
-    let mut file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&partial).map_err(explain)?;
-    file.write_all(&encode(scan)).and_then(|()| file.sync_all()).and_then(|()| std::fs::rename(&partial, path)).map_err(explain)
+    let bytes = encode(scan);
+    if std::fs::metadata(path).is_ok_and(|metadata| !metadata.is_file()) {
+        return std::fs::write(path, bytes).map_err(explain);
+    }
+    let mut partial = path.as_os_str().to_owned();
+    partial.push(format!(".{}.partial", std::process::id()));
+    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&partial).map_err(explain)?;
+    let result = file.write_all(&bytes).and_then(|()| file.sync_all()).and_then(|()| std::fs::rename(&partial, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    result.map_err(explain)
 }
 
 /// The scan files in `directory`, the oldest first, each with its scan's time. There are none if
@@ -503,9 +529,9 @@ pub mod tests {
         let data = |file, sample, checksums, zero_sectors, is_copy| Content::Data(Data { file, sample, checksums, zero_sectors, is_copy });
         let contents = [
             data(None, None, Checksums::Unknown, 0, false),
-            data(Some(FileFacts { form: Form::Preallocated, ram_sectors: 8, dead_sectors: None }), None, Checksums::None, 0, false),
-            data(Some(FileFacts { form: Form::Written(Compression::Zstd), ram_sectors: 32, dead_sectors: Some(3) }), None, Checksums::All, 0, true),
-            data(Some(FileFacts { form: Form::Written(Compression::None), ram_sectors: 8, dead_sectors: Some(0) }), Some(Sample { entropy: 255, squeezed: 0 }), Checksums::Some, 300, false),
+            data(Some(FileFacts { form: Form::Preallocated, ram_sectors: 8, dead_sectors: None, counted: 0 }), None, Checksums::None, 0, false),
+            data(Some(FileFacts { form: Form::Written(Compression::Zstd), ram_sectors: 32, dead_sectors: Some(3), counted: 26_000 }), None, Checksums::All, 0, true),
+            data(Some(FileFacts { form: Form::Written(Compression::None), ram_sectors: 8, dead_sectors: Some(0), counted: 7 }), Some(Sample { entropy: 255, squeezed: 0 }), Checksums::Some, 300, false),
             Content::Tree { level: 0, place: 255 },
             Content::Tree { level: 7, place: 0 },
         ];
@@ -558,8 +584,8 @@ pub mod tests {
     }
 
     #[test]
-    fn a_damaged_part_is_an_error() {
-        // As above, but inside of what is compressed, which zstd would notice only by chance.
+    fn a_damaged_part_does_not_panic() {
+        // Changes inside of what is compressed, which zstd would notice only by chance.
         let scan = example();
         let part = decompress(&encode_group(&scan.groups[0])).unwrap();
         let outline = decompress(&encode_outline(&scan, &[1, 1])).unwrap();
@@ -583,12 +609,17 @@ pub mod tests {
     fn old_scans_are_thinned_out() {
         let now = 1000 * DAY;
         let hours = |from: u64, to: u64| (from * 24..to * 24).map(|hour| hour * 3600).collect::<Vec<_>>();
-        let kept = |times: &[u64]| times.iter().zip(expired(times, now)).filter(|(_, expired)| !expired).map(|(&time, _)| time).collect::<Vec<_>>();
+        let kept_at = |now: u64, times: &[u64]| times.iter().zip(expired(times, now)).filter(|(_, expired)| !expired).map(|(&time, _)| time).collect::<Vec<_>>();
+        let kept = |times: &[u64]| kept_at(now, times);
         assert_eq!(kept(&hours(998, 1000)).len(), 48);
         assert_eq!(kept(&hours(950, 960)), (950..960).map(|day| day * DAY).collect::<Vec<_>>());
         assert_eq!(kept(&hours(700, 721)), [700 * DAY, 707 * DAY, 714 * DAY]);
-        // Thinning out again what was kept deletes nothing more, whatever time has passed.
-        let all = kept(&hours(600, 1000));
-        assert_eq!(kept(&all), all);
+        // Doing it after each scan leaves the same ones.
+        let mut scans = Vec::new();
+        for time in hours(600, 1000) {
+            scans.push(time);
+            scans = kept_at(time, &scans);
+        }
+        assert_eq!(kept(&scans), kept(&hours(600, 1000)));
     }
 }

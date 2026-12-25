@@ -8,6 +8,7 @@
 
 use crate::format::{self, Block, Chunk, DeviceItem, Key, MAX_NODE_SIZE, Pointer, SUPERBLOCK_SIZE, SUPERBLOCKS, Superblock, item};
 use crate::parallel;
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io;
@@ -76,7 +77,7 @@ pub struct Root {
 /// A block of a btree that a walk found. Of a leaf, nothing was read.
 #[derive(Clone, Copy, Debug)]
 pub struct Found {
-    /// The ID of the tree: the lowest, if several trees share the block.
+    /// The ID of the tree. If several trees share the block, it is the lowest of those that the kernel isn't freeing.
     pub tree: u64,
     /// The first key in the block, or less.
     pub key: Key,
@@ -103,6 +104,30 @@ impl Walk {
     }
 }
 
+/// Open the block devices or image files `paths`, which have to be of one filesystem. Returns the newest of their
+/// superblocks, and the devices by their IDs.
+fn open_devices(paths: &[PathBuf]) -> Result<(Superblock, BTreeMap<u64, Device>), String> {
+    let mut devices = BTreeMap::new();
+    let mut newest: Option<Superblock> = None;
+    for path in paths {
+        let device = Device::open(path)?;
+        let superblock = device.superblock()?;
+        if newest.as_ref().is_some_and(|newest| newest.fsid != superblock.fsid) {
+            return Err(format!("{} is of another filesystem than {}", path.display(), paths[0].display()));
+        }
+        devices.insert(superblock.device.id, device);
+        if newest.as_ref().is_none_or(|newest| newest.generation < superblock.generation) {
+            newest = Some(superblock);
+        }
+    }
+    Ok((newest.ok_or("no devices")?, devices))
+}
+
+/// The superblock that `Filesystem::open` would begin with.
+pub fn superblock(paths: &[PathBuf]) -> Result<Superblock, String> {
+    Ok(open_devices(paths)?.0)
+}
+
 /// A filesystem as one of its superblocks has it.
 pub struct Filesystem {
     pub superblock: Superblock,
@@ -118,20 +143,7 @@ impl Filesystem {
     /// Open the filesystem that is on the block devices or image files `paths`: all of its devices,
     /// or at least enough of them to read its btrees.
     pub fn open(paths: &[PathBuf]) -> Result<Filesystem, String> {
-        let mut devices = BTreeMap::new();
-        let mut newest: Option<Superblock> = None;
-        for path in paths {
-            let device = Device::open(path)?;
-            let superblock = device.superblock()?;
-            if newest.as_ref().is_some_and(|newest| newest.fsid != superblock.fsid) {
-                return Err(format!("{} is of another filesystem than {}", path.display(), paths[0].display()));
-            }
-            devices.insert(superblock.device.id, device);
-            if newest.as_ref().is_none_or(|newest| newest.generation < superblock.generation) {
-                newest = Some(superblock);
-            }
-        }
-        let superblock = newest.ok_or("no devices")?;
+        let (superblock, devices) = open_devices(paths)?;
         let chunks = superblock.system_chunks.iter().cloned().collect();
         let mut filesystem = Filesystem { superblock, device_items: Vec::new(), chunks, devices };
 
@@ -196,6 +208,8 @@ impl Filesystem {
     pub fn walk(&self, roots: &[Root]) -> Result<Walk, String> {
         let mut walk = Walk::default();
         let dying: HashSet<u64> = roots.iter().filter(|root| root.is_dying).map(|root| root.tree).collect();
+        // Nearly always there are none.
+        let is_dying = |tree: u64| !dying.is_empty() && dying.contains(&tree);
         // What was found and not read yet, by level. Going down one level of all trees at a time
         // keeps every thread busy, and means that all who share a block come to it together.
         let mut found: Vec<Vec<Found>> = vec![Vec::new(); 256];
@@ -204,9 +218,11 @@ impl Filesystem {
         }
         for level in (0..found.len()).rev() {
             let mut blocks = std::mem::take(&mut found[level]);
-            blocks.sort_unstable_by_key(|block| (block.pointer.address, block.tree, block.key));
+            // A tree that is being freed can point to an address where another block is by now, of a later generation.
+            // Those are two blocks, of which only the later one can be read.
+            blocks.sort_unstable_by_key(|block| (block.pointer.address, Reverse(block.pointer.generation), is_dying(block.tree), block.tree, block.key));
             blocks.dedup_by(|later, first| {
-                let is_same = later.pointer.address == first.pointer.address;
+                let is_same = later.pointer == first.pointer;
                 if is_same {
                     first.sharers = first.sharers.saturating_add(later.sharers);
                 }
@@ -219,7 +235,8 @@ impl Filesystem {
             let pointers: Vec<Pointer> = blocks.iter().map(|block| block.pointer).collect();
             let children = self.read_blocks(&pointers, None, |block| block.pointers().collect::<Vec<_>>());
             for (parent, children) in blocks.iter().zip(children) {
-                if children.is_err() && dying.contains(&parent.tree) {
+                // The tree is one that isn't being freed, if any such tree has the block.
+                if children.is_err() && is_dying(parent.tree) {
                     continue;
                 }
                 walk.nodes.push(*parent);
@@ -231,8 +248,7 @@ impl Filesystem {
     }
 }
 
-/// Tell the UUID of the mounted btrfs filesystem that the file or directory `path` is on, or None if
-/// it isn't on btrfs.
+/// Tell the UUID of the mounted btrfs filesystem that the directory `path` is on, or None if it isn't on btrfs.
 fn mounted_at(path: &Path) -> io::Result<Option<format::Uuid>> {
     // struct btrfs_ioctl_fs_info_args: max_id, num_devices, fsid, ...
     const FS_INFO: libc::Ioctl = 0x8400941fu32 as libc::Ioctl;
@@ -248,14 +264,14 @@ fn mounted_at(path: &Path) -> io::Result<Option<format::Uuid>> {
 /// The devices of the mounted filesystem with this UUID, or None if it isn't mounted.
 fn mounted_devices(fsid: format::Uuid) -> Option<Vec<PathBuf>> {
     let names = std::fs::read_dir(format!("/sys/fs/btrfs/{fsid}/devices")).ok()?;
-    let mut paths: Vec<PathBuf> = names.filter_map(|name| Some(Path::new("/dev").join(name.ok()?.file_name()))).collect();
+    // The kernel writes / as ! in the names there.
+    let mut paths: Vec<PathBuf> = names.filter_map(|name| Some(Path::new("/dev").join(name.ok()?.file_name().to_str()?.replace('!', "/")))).collect();
     paths.sort();
     Some(paths)
 }
 
-/// Find all devices of the filesystem that `given` names: a file or directory on a mounted
-/// btrfs filesystem, one device of a mounted one, or all of the devices or image files of one that
-/// isn't mounted.
+/// Find all devices of the filesystem that `given` names: a directory on a mounted btrfs filesystem, one device of a
+/// mounted one, or all of the devices or image files of one that isn't mounted.
 pub fn find_devices(given: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     let [path] = given else {
         return Ok(given.to_vec());

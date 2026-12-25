@@ -549,9 +549,15 @@ fn paint_age<'a>(scan: &'a Scan, classes: &mut Classes) -> Painter<'a> {
         &["last hour", "last day", "last week", "last 30 days", "last 90 days", "last year", "older"],
         &[0xffe1ce, 0xfec29a, 0xff9f59, 0xf1811b, 0xd46d02, 0xb55c00, 0x974c00],
     );
-    // The first generation of each class but the last.
-    let limits: Vec<u64> = [HOUR, DAY, 7 * DAY, 30 * DAY, 90 * DAY, 365 * DAY].iter().map(|&age| scan.generation_at(scan.time.saturating_sub(age))).collect();
-    by_extent(scan, move |extent| first + limits.iter().take_while(|&&limit| u64::from(extent.generation) < limit).count() as u8)
+    // The first generation of each class but the last, as far as it is known.
+    let limits: Vec<Option<u64>> = [HOUR, DAY, 7 * DAY, 30 * DAY, 90 * DAY, 365 * DAY].iter().map(|&age| scan.generation_at(scan.time.saturating_sub(age))).collect();
+    let oldest = scan.clock.first().map_or(0, |&(generation, _)| generation);
+    by_extent(scan, move |extent| {
+        let generation = u64::from(extent.generation);
+        let class = limits.iter().take_while(|limit| limit.is_some_and(|limit| generation < limit)).count();
+        // Older than all that is known, so it can be of this class or of any after it.
+        if limits.get(class) == Some(&None) && generation < oldest { NOT_READ } else { first + class as u8 }
+    })
 }
 
 fn paint_changes<'a>(scan: &'a Scan, previous: Option<&'a Scan>, classes: &mut Classes) -> Painter<'a> {
@@ -757,7 +763,7 @@ mod tests {
 
     /// An extent of `length` sectors at `start`, with uncompressed data.
     fn extent(start: u32, length: u32, generation: u32) -> Extent {
-        let file = FileFacts { form: Form::Written(Compression::None), ram_sectors: length, dead_sectors: Some(0) };
+        let file = FileFacts { form: Form::Written(Compression::None), ram_sectors: length, dead_sectors: Some(0), counted: 1 };
         let data = Data { file: Some(file), checksums: Checksums::All, ..Data::default() };
         Extent { start, length, generation, references: 1, owner: 0, content: Content::Data(data) }
     }
@@ -863,6 +869,15 @@ mod tests {
     }
 
     #[test]
+    fn an_age_before_the_clock_is_unknown() {
+        let mut scan = scan(1000, vec![extent(0, 10, 5), extent(10, 10, 400), extent(20, 10, 999)]);
+        // Generation 100 was 3 days ago, and nothing is known of before that.
+        scan.clock = vec![(100, scan.time - 3 * DAY), (1000, scan.time)];
+        let expected = [(10, "not read by the scan"), (20, "last week"), (30, "last hour"), (900, "free in chunks"), (1600, "not read by the scan")];
+        assert_eq!(runs(Coloring::Age, &scan, None), named(&expected));
+    }
+
+    #[test]
     fn a_chunk_on_a_superblock_has_a_hole() {
         let mut scan = scan(9, vec![extent(0, 100, 3)]);
         // The chunk begins 100 sectors before the superblock's copy, and the kernel leaves out the 16 sectors there.
@@ -885,7 +900,7 @@ mod tests {
     fn waste_is_as_long_as_it_is() {
         let mut half = extent(0, 100, 3);
         // Compressed to a quarter, and half of it dead.
-        let file = FileFacts { form: Form::Written(Compression::Zstd), ram_sectors: 400, dead_sectors: Some(200) };
+        let file = FileFacts { form: Form::Written(Compression::Zstd), ram_sectors: 400, dead_sectors: Some(200), counted: 1 };
         half.content = Content::Data(Data { file: Some(file), zero_sectors: 10, checksums: Checksums::All, ..Data::default() });
         let mut copy = extent(200, 10, 3);
         copy.content = Content::Data(Data { is_copy: true, checksums: Checksums::All, ..Data::default() });

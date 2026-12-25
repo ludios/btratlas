@@ -2,7 +2,7 @@
 //! that is for testing.
 
 use crate::disk::{Buffer, Filesystem, find_devices};
-use crate::format::{Compression, STRIPE};
+use crate::format::{Compression, STRIPE, tree};
 use crate::image_tests::Directory;
 use crate::model::{Checksums, Content, Data, Form, Scan};
 use crate::panel::extent_at;
@@ -11,6 +11,7 @@ use std::io::Write;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 const SECTOR: usize = 4096;
@@ -46,7 +47,8 @@ impl Mounted {
         arguments.extend(options);
         arguments.extend(mounted.devices.iter().map(String::as_str));
         run("mkfs.btrfs", &arguments);
-        run("mount", &[&mounted.devices[0], mounted.top.to_str().unwrap()]);
+        // A short time between transactions, for which some of the tests wait.
+        run("mount", &["--options", "commit=1", &mounted.devices[0], mounted.top.to_str().unwrap()]);
         mounted
     }
 
@@ -261,12 +263,20 @@ fn snapshots_share_until_they_are_written_to() {
     for index in 0..500 {
         write(&mounted.path(&format!("original/{index}")), &labelled(index, 1));
     }
+    write(&mounted.path("original/overwritten"), &labelled(1001, 8));
+    mounted.btrfs(&["filesystem", "sync", "/"]);
+    std::fs::OpenOptions::new().write(true).open(mounted.path("original/overwritten")).and_then(|file| file.write_all_at(&labelled(1002, 4), 0)).expect("the file can be written");
+    let first = mounted.scan(None);
     for name in ["/first", "/second"] {
         mounted.btrfs(&["subvolume", "snapshot", "/original", name]);
     }
     let scan = mounted.scan(None);
     assert!(extents(&mounted, &scan).iter().all(|extent| extent.5 == 3), "all three have each extent");
     assert_eq!(scan.trees.iter().filter(|tree| tree.id >= 256 && tree.leaves > 5).count(), 1, "the shared leaves count for one tree");
+
+    // The first scan has what is dead only from before the extents were shared, but nothing of that changed.
+    let next = mounted.scan(Some(&first));
+    assert!(extents(&mounted, &next).iter().all(|extent| extent.4.file.expect("every extent's file was read").dead_sectors == Some(if extent.2 == 1001 { 4 } else { 0 })));
 
     // Changing one file copies its leaf, but not the others.
     write(&mounted.path("second/7"), &labelled(1000, 1));
@@ -281,7 +291,7 @@ fn snapshots_share_until_they_are_written_to() {
     mounted.btrfs(&["subvolume", "sync", "/"]);
     let scan = mounted.scan(Some(&scan));
     let found = extents(&mounted, &scan);
-    assert_eq!(found.len(), 501);
+    assert_eq!(found.len(), 503);
     let references = |file: u32| found.iter().find(|extent| extent.2 == file).expect("the file's extent is there").5;
     assert_eq!((references(7), references(1000), references(300)), (1, 1, 2));
     // These are in leaves that no longer belong to the tree that wrote them.
@@ -292,4 +302,92 @@ fn snapshots_share_until_they_are_written_to() {
             assert!(!users.names.is_empty() && users.names.iter().all(|name| name.starts_with("first/") || name.starts_with("second/")), "{:?}", users.names);
         }
     }
+}
+
+#[test]
+#[ignore = "it needs root and loop devices"]
+fn a_chunk_that_begins_without_checksums_has_them_later() {
+    // With blocks of 4 KiB, a leaf has the checksums of less than 4 MiB.
+    let mounted = Mounted::new(1, &["--nodesize", "4k", "--data", "single"]);
+    let path = mounted.path("no copy on write");
+    std::fs::File::create(&path).expect("the file can be made");
+    run("chattr", &["+C", path.to_str().unwrap()]);
+    std::fs::File::options().write(true).open(&path).and_then(|mut file| file.write_all(&labelled(1, 256))).expect("the file can be written");
+    mounted.btrfs(&["filesystem", "sync", "/"]);
+    // btrfs keeps extents of like size together, so that these are in the same chunk.
+    for index in 2..30 {
+        write(&mounted.path(&index.to_string()), &labelled(index, 256));
+    }
+    let scan = mounted.scan(None);
+    assert!(scan.trees.iter().any(|tree| tree.id == tree::CSUM && tree.leaves > 1));
+    let found = extents(&mounted, &scan);
+    let first = found.iter().min_by_key(|extent| extent.0).expect("there are extents");
+    assert_eq!(first.2, 1, "the file without checksums comes first");
+    let group = scan.group_at(first.0).expect("a group has the extent");
+    assert!(group.extents.len() > 1, "others are in the same chunk");
+    for (_, _, file, _, data, _) in found {
+        assert_eq!(data.checksums, if file == 1 { Checksums::None } else { Checksums::All });
+    }
+}
+
+#[test]
+#[ignore = "it needs root and loop devices"]
+fn references_that_do_not_fit_in_the_extents_item_count() {
+    let mounted = Mounted::new(1, &[]);
+    mounted.btrfs(&["subvolume", "create", "/original"]);
+    write(&mounted.path("original/0"), &labelled(1, 8));
+    for index in 1..200 {
+        run("cp", &["--reflink=always", mounted.path("original/0").to_str().unwrap(), mounted.path(&format!("original/{index}")).to_str().unwrap()]);
+    }
+    mounted.btrfs(&["subvolume", "snapshot", "/original", "/snapshot"]);
+    let found = extents(&mounted, &mounted.scan(None));
+    assert_eq!(found.iter().map(|extent| (extent.2, extent.5)).collect::<Vec<_>>(), [(1, 400)]);
+}
+
+#[test]
+#[ignore = "it needs root and loop devices"]
+fn a_filesystem_that_changes_all_the_time_can_be_scanned() {
+    let mounted = Mounted::new(1, &[]);
+    mounted.btrfs(&["subvolume", "create", "/original"]);
+    for index in 0..3000 {
+        write(&mounted.path(&format!("original/{index}")), &labelled(index, 1 + index % 5));
+    }
+    mounted.btrfs(&["filesystem", "sync", "/"]);
+    let devices = find_devices(std::slice::from_ref(&mounted.top)).expect("the devices are found");
+    let is_done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for round in 0.. {
+                for index in (round % 7..3000).step_by(7) {
+                    write(&mounted.path(&format!("original/{index}")), &labelled(index, 1 + round % 5));
+                }
+                // The snapshot before the last one is deleted, so there is always one that the kernel is freeing.
+                mounted.btrfs(&["subvolume", "snapshot", "/original", &format!("/snapshot {round}")]);
+                if round > 0 {
+                    mounted.btrfs(&["subvolume", "delete", &format!("/snapshot {}", round - 1)]);
+                }
+                mounted.btrfs(&["filesystem", "sync", "/"]);
+                if is_done.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+        });
+        let mut previous = None;
+        let mut generations = Vec::new();
+        for _ in 0..200 {
+            let result = scan::scan(&devices, previous.as_ref(), Duration::from_secs(20), &|line| if line.contains("again") || line.contains("bug") { println!("{line}") });
+            let is_right = result.as_ref().is_ok_and(|scan| scan::count_wrong(&scan.groups, scan.sector_size) == 0);
+            if !is_right {
+                is_done.store(true, Ordering::Relaxed);
+            }
+            let scan = result.expect("the scan works");
+            assert!(is_right, "the extents and the free space add up");
+            generations.push(scan.generation);
+            previous = Some(scan);
+        }
+        is_done.store(true, Ordering::Relaxed);
+        generations.dedup();
+        println!("scans of {} generations", generations.len());
+        assert!(generations.len() > 10);
+    });
 }

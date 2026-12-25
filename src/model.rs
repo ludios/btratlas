@@ -106,6 +106,9 @@ pub struct FileFacts {
     /// file refers to any other part of the extent; u16::MAX for at least so many. None if not
     /// every reference was found.
     pub dead_sectors: Option<u16>,
+    /// How many references the extent tree counted when `dead_sectors` was looked for, so that the next scan can tell
+    /// whether it has to do that again; 0 if it has to in any case.
+    pub counted: u16,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,18 +181,18 @@ impl Scan {
     }
 
     /// The first generation that isn't from before `time`, as far as `clock` tells: the reverse of
-    /// `time_of`.
-    pub fn generation_at(&self, time: u64) -> u64 {
+    /// `time_of`. None if `time` is before all that `clock` knows.
+    pub fn generation_at(&self, time: u64) -> Option<u64> {
         let after = self.clock.partition_point(|&(_, known)| known < time);
         let Some(&(later, later_time)) = self.clock.get(after) else {
-            return self.generation + 1;
+            return Some(self.generation + 1);
         };
         let Some(&(earlier, earlier_time)) = after.checked_sub(1).and_then(|before| self.clock.get(before)) else {
-            return 0;
+            return (later_time == time).then_some(later);
         };
         // `later_time` isn't before `time`, and `earlier_time` is.
         let share = (time - earlier_time) as f64 / (later_time - earlier_time) as f64;
-        earlier + ((later - earlier) as f64 * share).ceil() as u64
+        Some(earlier + ((later - earlier) as f64 * share).ceil() as u64)
     }
 
     /// The block group that has the logical address `address`.
