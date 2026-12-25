@@ -2,6 +2,7 @@
 
 use crate::coloring::Color;
 use std::ops::Range;
+use unicode_width::UnicodeWidthChar;
 
 pub const PLAIN:   &str = "";
 pub const BOLD:    &str = "1";
@@ -14,14 +15,9 @@ pub fn on(color: Color) -> String {
     format!("48;2;{red};{green};{blue}")
 }
 
-/// How many characters wide the terminal shows `character`. Terminals differ for some, but these are the
-/// large ranges.
+/// How many characters wide the terminal shows `character`, as most terminals do.
 pub fn width_of(character: char) -> usize {
-    match character {
-        '\u{300}'..='\u{36f}' | '\u{483}'..='\u{489}' | '\u{591}'..='\u{5bd}' | '\u{610}'..='\u{61a}' | '\u{64b}'..='\u{65f}' | '\u{1ab0}'..='\u{1aff}' | '\u{20d0}'..='\u{20ff}' | '\u{fe00}'..='\u{fe0f}' | '\u{fe20}'..='\u{fe2f}' => 0,
-        '\u{1100}'..='\u{115f}' | '\u{2e80}'..='\u{303e}' | '\u{3041}'..='\u{a4cf}' | '\u{ac00}'..='\u{d7a3}' | '\u{f900}'..='\u{faff}' | '\u{fe30}'..='\u{fe6f}' | '\u{ff00}'..='\u{ff60}' | '\u{ffe0}'..='\u{ffe6}' | '\u{1f300}'..='\u{1f64f}' | '\u{1f680}'..='\u{1f6ff}' | '\u{1f900}'..='\u{1f9ff}' | '\u{20000}'..='\u{3fffd}' => 2,
-        _ => 1,
-    }
+    character.width().unwrap_or(0)
 }
 
 /// A line, or a part of one. `A` is what a click can do.
