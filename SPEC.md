@@ -74,11 +74,11 @@ PATH is a directory on a mounted btrfs filesystem (`/` by default), or a device,
 The map has one of two address spaces, and `v` switches:
 
 - **Devices**: each device from its first byte to its last, one after the other. A chunk with the profile DUP or RAID1 is there twice.
-- **Logical**: the chunks in the order of their logical addresses, each once. btrfs never reuses a logical address, so that is the order in which they were allocated.
+- **Logical**: the chunks in the order of their logical addresses, each once. That is the order in which they were allocated, because btrfs puts each new chunk after the last one. (If the last chunk is deleted, the next one gets its address. So the same address in two scans can be of two chunks.)
 
-The space is cut into tiles, which fill the map in rows. A tile is 1 GiB on most filesystems. On devices, the tiles begin where most chunks do, so nearly every chunk has a tile of its own (on the desktop above, 684 of 733). In the logical space, each chunk begins a new tile.
+The space is cut into tiles, which fill the map in rows. A tile is 1 GiB on most filesystems. On devices, the tiles begin where most chunks do, so nearly every chunk has a tile of its own (on the desktop above, 684 of 733). In the logical space, each chunk begins a new tile, and a longer one continues in the next. The end of a tile that has no addresses is empty.
 
-Inside a tile, the addresses follow a Hilbert curve: it goes through all squares of the tile without a jump, so extents that are neighbors on the disk are neighbors on the map. It has another property that makes zooming work: with twice the squares in each direction, each square is replaced by four that have the same addresses. So zooming in enlarges the picture and adds detail, and nothing moves elsewhere. The closest zoom has a square for each sector of 4 KiB.
+Inside a tile, the addresses follow a Hilbert curve: it goes through all squares of the tile without a jump, so extents that are neighbors on the disk are neighbors on the map. It has another property that makes zooming work: with twice the squares in each direction, each square is replaced by four that share its addresses. So zooming in enlarges the picture and adds detail, and nothing moves elsewhere. The closest zoom has a square for each of the filesystem's sectors, which have 4 KiB on nearly all filesystems.
 
 (Rejected: rows of addresses, as `dimmscrub watch` has. Astra and Neon both preferred them, at least for a map that is zoomed in, because one can read addresses and lengths off them. But there, each zoom puts every address elsewhere on the screen, and one chunk of a large disk is a line one pixel high. The panel tells addresses and lengths.)
 
@@ -93,31 +93,31 @@ A coloring puts each sector in one of about ten classes. The legend beside the m
 | Key | Coloring | Classes |
 |---|---|---|
 | `1` | Kind | data, data without checksums, preallocated, metadata by tree, system; free space in chunks, space in no chunk, superblocks, parity |
-| `2` | Fullness | the chunk's fullness, in tenths; and the chunks that `btrfs balance start -dusage=N -musage=N` would pick, where `[` and `]` change N. Beside it, for each N, how many chunks that is and how many bytes they hold, which a balance would have to write again |
-| `3` | Free space | free ranges by length: many short ones mean that a chunk can only take small extents. Also small extents between two free ranges that would be a long one without them |
+| `2` | Fullness | the chunk's fullness, in tenths; and the chunks that `btrfs balance start -dusage=N -musage=N` would pick, where `[` and `]` change N. Beside it, for each N, how many chunks that is and how many bytes they hold, which a balance would have to write again (twice, for chunks with two copies) |
+| `3` | Free space | free ranges by length: a chunk that only has short ones can only take small extents. Also small extents between two free ranges that would be a long one without them |
 | `4` | Extent size | by length, with limits at 128 KiB and 8 MiB, where btrfs's size classes for block groups have them |
 | `5` | Age | by the time since the extent was written |
-| `6` | Changes | since the previous scan: written where space was free, written where another extent was, freed, used from more places than before or from fewer, unchanged |
+| `6` | Changes | since the previous scan: written where space was free, written where another extent was, freed, used from more places than before or from fewer, unchanged. A write in place, to data without checksums, doesn't show |
 | `7` | Compression | the compressed size as a share of the original; and for what isn't compressed, how much zstd would save |
-| `8` | Entropy | bits per byte of the samples |
-| `9` | Sharing | how many files, snapshots and reflinks use the extent |
-| `0` | Waste | copies of another extent, parts of extents that no file uses any more, sectors of zeros |
-| `o` | Owner | the subvolume or tree |
+| `8` | Entropy | bits per byte of the extent's sample |
+| `9` | Sharing | from how many places the extent is used: each reference to it, times the number of snapshots that share the tree block with the reference |
+| `0` | Waste | copies of another extent, parts of extents that no file uses any more, sectors of zeros. Which part of a compressed extent is unused can't be told, only how much, so an extent has one class for all of it |
+| `o` | Owner | the subvolume or tree that the extent's first reference is from |
 | `t` | Tree order | metadata by its place in its tree: smooth where neighbors in the tree are neighbors on the disk, and noise where reading the tree in order means seeking |
 
 The panel says "about" with a time that comes from a generation. A generation becomes a time through the inodes in the leaves that were read: each has the generation and the time at which it was created.
 
 ## Pointing at things
 
-A click selects the place under the mouse. The panel beside the map shows which classes the square's sectors have, as its color is only their average; its device and logical address; its chunk (profile, fullness, number of extents, longest free range); and its extent: length, age, references, compression, samples, dead parts, tree and level. Other copies of the place (DUP, RAID1) are marked on the map too.
+A click selects the place under the mouse. The panel beside the map shows which classes the square's sectors have, as its color is only their average; its device and logical address; its chunk (profile, fullness, number of extents, longest free range); and its extent: length, age, references, compression, samples, dead parts, tree and level. The other copies of the place (DUP, RAID1, RAID10) are marked on the map too. What a place doesn't have, such as an extent where it is free, the panel leaves out.
 
-If the filesystem is there, and btrview runs as root, the panel also names the files that use the extent. This is looked up in the trees when the place is selected. For an old scan, btrview first checks that the extent is still the same, by its length and generation, and otherwise says that it is gone. Control characters in names are escaped.
+If the filesystem is there, and btrview runs as root, the panel also names the files that use the extent now. This is looked up in the trees when the place is selected. For an old scan, btrview first checks that the extent is still the same, by its length and generation, and otherwise says that it is gone. Control characters in names are escaped.
 
-The wheel zooms at the mouse, `+` and `-` at the selection, dragging and the arrow keys move the map, and `Home` shows all of it. Everything that the mouse does has a key.
+The arrow keys move the selection by a square, and the map with it when it reaches the edge. The wheel zooms at the mouse, `+` and `-` at the selection, dragging moves the map, and `Home` shows all of it. Everything that the mouse does has a key.
 
 ## Scans over time
 
-`<` and `>` go to the previous and the next scan. The part of the map that is shown, the selection and the coloring stay the same. A line above the map has a column for each scan, as high as the filesystem was full; a click on it goes there.
+`<` and `>` go to the previous and the next scan. The part of the map that is shown, the selection and the coloring stay the same. A line above the map has a column for each scan, as high as the filesystem was full (the used bytes of all chunks, as a share of the devices); a click on it goes there. If there are more scans than columns, it shows those around the current one.
 
 In the logical space, chunks that only other scans have keep an empty tile, so that the other tiles don't move.
 
