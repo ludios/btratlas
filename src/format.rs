@@ -405,9 +405,13 @@ impl Chunk {
     /// The logical ranges, counted from the chunk's start, that it can't use because of `kept_ranges`, in order and
     /// apart from each other.
     pub fn kept(&self) -> Vec<Range<u64>> {
+        // Old versions of mkfs.btrfs made a chunk at the very start of a device, and there only the first superblock and what
+        // is before it aren't used.
+        let start_of_device = 0..SUPERBLOCKS[0] + STRIPE;
+        let ranges: Vec<Range<u64>> = std::iter::once(start_of_device).chain(kept_ranges().skip(1)).collect();
         let mut found: Vec<Range<u64>> = Vec::new();
         for (part, &(_, start)) in self.stripes.iter().enumerate() {
-            for kept in kept_ranges() {
+            for kept in &ranges {
                 let end = kept.end.min(start + self.part_length());
                 let mut address = kept.start.max(start);
                 while address < end {
@@ -760,6 +764,14 @@ mod tests {
             let all: u64 = (0..parts as usize).map(|part| (0..chunk.part_length()).step_by(4096).filter(|&offset| chunk.logical(part, offset).is_some()).count() as u64).sum();
             assert_eq!(found, all, "{name}");
         }
+    }
+
+    #[test]
+    fn chunks_do_not_use_what_is_kept_for_superblocks() {
+        let kept = |start: u64| Chunk::new(128 << 20, Flags(Flags::DATA), vec![(1, start)]).expect("the chunk is valid").kept();
+        assert_eq!(kept(0), [0..128 << 10, 64 << 20..(64 << 20) + STRIPE]);
+        assert_eq!(kept(65 << 20), []);
+        assert_eq!(kept((64 << 20) - STRIPE), vec![STRIPE..2 * STRIPE]);
     }
 
     #[test]
