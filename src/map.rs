@@ -114,6 +114,27 @@ struct DeviceFrame {
     origin: u64,
 }
 
+/// The length that half of the bytes of `lengths` are in chunks of, or in longer ones.
+fn typical(mut lengths: Vec<u64>) -> u64 {
+    lengths.sort_unstable();
+    let half = lengths.iter().sum::<u64>() / 2;
+    let mut sum = 0;
+    lengths.into_iter().find(|length| {
+        sum += length;
+        sum >= half
+    }).unwrap_or(0)
+}
+
+/// How many bytes a tile has, if most chunks have `length`: that, or what is next below it and can be cut
+/// into squares down to `sector_size`, so that a tile is as wide as high.
+fn tile_size(length: u64, sector_size: u64) -> u64 {
+    let mut size = sector_size;
+    while size * 4 <= length {
+        size *= 4;
+    }
+    size
+}
+
 impl Frame {
     /// Make the frame of the scans `scans`, of one filesystem. Only their outlines matter.
     pub fn new<'a>(scans: impl IntoIterator<Item = &'a Scan>) -> Frame {
@@ -174,27 +195,6 @@ impl Frame {
         });
         tiles.collect()
     }
-}
-
-/// The length that half of the bytes of `lengths` are in chunks of, or in longer ones.
-fn typical(mut lengths: Vec<u64>) -> u64 {
-    lengths.sort_unstable();
-    let half = lengths.iter().sum::<u64>() / 2;
-    let mut sum = 0;
-    lengths.into_iter().find(|length| {
-        sum += length;
-        sum >= half
-    }).unwrap_or(0)
-}
-
-/// How many bytes a tile has, if most chunks have `length`: that, or what is next below it and can be cut
-/// into squares down to `sector_size`, so that a tile is as wide as high.
-fn tile_size(length: u64, sector_size: u64) -> u64 {
-    let mut size = sector_size;
-    while size * 4 <= length {
-        size *= 4;
-    }
-    size
 }
 
 /// Part of a device that a chunk has.

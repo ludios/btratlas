@@ -634,6 +634,12 @@ fn paint_sharing<'a>(scan: &'a Scan, classes: &mut Classes) -> Painter<'a> {
     by_extent(scan, move |extent| scale.class_of(u64::from(extent.references)))
 }
 
+/// Which share of an extent with `data` no file uses, from 0 to 1, if that is known.
+pub fn dead_share(data: Data) -> Option<f64> {
+    let facts = data.file?;
+    Some((f64::from(facts.dead_sectors?) / f64::from(facts.ram_sectors.max(1))).min(1.0))
+}
+
 fn paint_waste<'a>(scan: &'a Scan, classes: &mut Classes) -> Painter<'a> {
     let used = classes.add("in use", PLAIN);
     let copy = classes.add("copy of another extent", 0xdf7210);
@@ -654,12 +660,6 @@ fn paint_waste<'a>(scan: &'a Scan, classes: &mut Classes) -> Painter<'a> {
             Part::Extent(extent) => runs.add(extent.length, if matches!(extent.content, Content::Data(_)) { copy } else { used }),
         })
     })
-}
-
-/// Which share of an extent with `data` no file uses, from 0 to 1, if that is known.
-pub fn dead_share(data: Data) -> Option<f64> {
-    let facts = data.file?;
-    Some((f64::from(facts.dead_sectors?) / f64::from(facts.ram_sectors.max(1))).min(1.0))
 }
 
 fn paint_owner<'a>(scan: &'a Scan, classes: &mut Classes) -> Painter<'a> {
