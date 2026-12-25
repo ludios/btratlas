@@ -5,7 +5,9 @@ use crate::format::{Block, ExtentItem, FileExtent, Key, Pointer, Reference, Root
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::{Arc, Weak};
+use std::thread;
 
 /// How many names are looked up for the selected extent. One in a large file with many snapshots can have
 /// thousands.
@@ -14,8 +16,9 @@ const MOST_NAMES: usize = 20;
 const MOST_ITEMS: usize = 2000;
 /// How many extents of a square are looked up, those with the most of it first.
 const MOST_EXTENTS: usize = 2000;
-/// For how long extents are looked up before the user can do something again.
-const TURN: Duration = Duration::from_millis(200);
+/// How often an extent is looked up if something can't be read: while the filesystem changes, blocks that were in use
+/// when it was opened can be overwritten.
+const ATTEMPTS: usize = 3;
 /// How many directories deep a file can be: more would mean that they go in circles.
 const DEPTH: usize = 1000;
 /// How many bytes a compressed extent can have after decompression.
@@ -225,9 +228,28 @@ impl Finder {
         Err("the file's directories go in circles".to_string())
     }
 
-    /// Find up to `most` names of files that use `extent`, and after `deadline` only the first. None if the extent isn't
-    /// there any more.
-    pub fn users(&mut self, extent: DataExtent, most: usize, deadline: Instant) -> Result<Option<Users>, String> {
+    /// The paths, up to `most` of them, of the file in the tree `tree` that uses `extent` at `place`, which `places`
+    /// returned. None if that file isn't there, or doesn't use the extent there.
+    fn paths(&mut self, extent: DataExtent, tree: u64, place: (u64, u64, u64), most: usize) -> Result<Option<Vec<String>>, String> {
+        let (inode, first, last) = place;
+        let key = |offset: u64| Key { object: inode, kind: item::EXTENT_DATA, offset };
+        let mut is_there = false;
+        self.visit(tree, key(first), key(last), &mut |key, data| {
+            is_there = is_user(extent, key, data);
+            !is_there
+        })?;
+        if !is_there {
+            return Ok(None);
+        }
+        // A file that was deleted while it is open has no name.
+        let names = self.names(tree, inode)?.into_iter().take(most);
+        let paths: Result<_, String> = names.map(|(directory, name)| Ok(readable(&self.path(tree, directory, name)?))).collect();
+        paths.map(Some)
+    }
+
+    /// Find up to `most` names of files that use `extent`, or fewer if `is_wanted` returns false before that. None if the
+    /// extent isn't there any more. Fails only if no name was found.
+    pub fn users(&mut self, extent: DataExtent, most: usize, is_wanted: &dyn Fn() -> bool) -> Result<Option<Users>, String> {
         let is_same = |items: &Vec<Item>| {
             let (key, data) = &items[0];
             key.kind == item::EXTENT && key.offset == extent.length && ExtentItem::decode(*key, data).is_some_and(|item| item.generation == u64::from(extent.generation))
@@ -244,6 +266,7 @@ impl Finder {
             Reference::Tree { .. } | Reference::SharedTree { .. } => (u64::MAX, u64::MAX, 0),
         });
         let mut users = Users { names: Vec::new(), has_more: items.len() >= MOST_ITEMS };
+        let mut failure = None;
         let mut seen = HashSet::new();
         let subvolumes: Vec<u64> = self.roots.keys().copied().filter(|&tree| tree::has_files(tree)).collect();
         for reference in references {
@@ -251,42 +274,72 @@ impl Finder {
             // tree that the snapshot was made of, or a leaf that all of them share.
             let named = if let Reference::File { root, .. } = reference { Some(root) } else { None };
             let trees = named.into_iter().chain(subvolumes.iter().copied().filter(|&tree| Some(tree) != named));
-            let places = self.places(extent, reference)?;
-            for (tree, &(inode, first, last)) in trees.flat_map(|tree| places.iter().map(move |place| (tree, place))) {
-                if seen.contains(&(tree, inode)) || !self.roots.contains_key(&tree) {
+            let places = self.places(extent, reference).unwrap_or_else(|error| {
+                failure = Some(error);
+                Vec::new()
+            });
+            for (tree, &place) in trees.flat_map(|tree| places.iter().map(move |place| (tree, place))) {
+                if users.names.len() >= most || !is_wanted() {
+                    users.has_more = true;
+                    return Ok(Some(users));
+                }
+                if seen.contains(&(tree, place.0)) || !self.roots.contains_key(&tree) {
                     continue;
                 }
-                let mut is_there = false;
-                let key = |offset: u64| Key { object: inode, kind: item::EXTENT_DATA, offset };
-                self.visit(tree, key(first), key(last), &mut |key, data| {
-                    is_there = is_user(extent, key, data);
-                    !is_there
-                })?;
-                if !is_there {
-                    continue;
-                }
-                seen.insert((tree, inode));
-                // A file that was deleted while it is open has no name.
-                for (directory, name) in self.names(tree, inode)? {
-                    if users.names.len() >= most || !users.names.is_empty() && Instant::now() > deadline {
-                        users.has_more = true;
-                        return Ok(Some(users));
+                match self.paths(extent, tree, place, most - users.names.len()) {
+                    Ok(Some(paths)) => {
+                        users.names.extend(paths);
+                        seen.insert((tree, place.0));
                     }
-                    users.names.push(readable(&self.path(tree, directory, name)?));
+                    Ok(None) => {}
+                    Err(error) => failure = Some(error),
                 }
             }
         }
-        Ok(Some(users))
+        users.has_more |= failure.is_some();
+        failure.filter(|_| users.names.is_empty()).map_or(Ok(Some(users)), Err)
     }
 }
 
-/// The files in a square of the map, as far as they were looked up.
+/// What `Finder::users` found for an extent.
+type Found = Result<Option<Users>, String>;
+
+/// Look up `extents` in the filesystem on `devices`, which has the UUID `fsid`, and send what is found for each of them to
+/// `found`, until `is_wanted` returns false.
+fn look_up(devices: &[PathBuf], fsid: Uuid, extents: &[DataExtent], found: &Sender<Found>, is_wanted: &dyn Fn() -> bool) {
+    let mut finder = Finder::open(devices, fsid);
+    for (index, &extent) in extents.iter().enumerate() {
+        let most = if index == 0 { MOST_NAMES } else { 1 };
+        let mut users = Err(String::new());
+        for attempt in 0..ATTEMPTS {
+            if attempt > 0 {
+                finder = Finder::open(devices, fsid);
+            }
+            users = match &mut finder {
+                Ok(finder) => finder.users(extent, most, is_wanted),
+                Err(error) => Err(error.clone()),
+            };
+            if users.is_ok() {
+                break;
+            }
+        }
+        // If the filesystem can't be opened any more, the other extents would fail like this one.
+        if !is_wanted() || found.send(users).is_err() || finder.is_err() {
+            return;
+        }
+    }
+}
+
+/// The files in a square of the map, as far as they were looked up. A thread does that, because it can take long on a slow
+/// disk, or if there are many snapshots.
 pub struct Files {
     /// The extents of data in the square, each with how many bytes of it are in there, in the order in which they are
     /// looked up.
     pub extents: Vec<(DataExtent, u64)>,
-    /// What was found for the first ones; see `Finder::users`.
-    users: Vec<Result<Option<Users>, String>>,
+    /// What was found for the first ones.
+    users: Vec<Found>,
+    /// Where the thread sends what it finds, if it was started; it stops when the Arc is gone.
+    thread: Option<(Receiver<Found>, Arc<()>)>,
 }
 
 /// What the bytes of a square belong to, if it isn't a file with a name.
@@ -303,9 +356,14 @@ pub struct Rest {
 
 impl Files {
     pub fn new(extents: Vec<(DataExtent, u64)>) -> Files {
-        Files { extents, users: Vec::new() }
+        Files { extents, users: Vec::new(), thread: None }
     }
 
+    pub fn is_started(&self) -> bool {
+        self.thread.is_some()
+    }
+
+    /// Whether something was found.
     pub fn has_begun(&self) -> bool {
         !self.users.is_empty()
     }
@@ -314,22 +372,37 @@ impl Files {
         self.users.len() >= self.extents.len().min(MOST_EXTENTS)
     }
 
-    /// Look up the next extents in the filesystem on `devices`, which has the UUID `fsid`, for a moment.
-    pub fn look_up(&mut self, devices: &[PathBuf], fsid: Uuid) {
-        let deadline = Instant::now() + TURN;
-        match Finder::open(devices, fsid) {
-            Ok(mut finder) => {
-                while !self.is_done() && (Instant::now() < deadline || !self.has_begun()) {
-                    let most = if self.has_begun() { 1 } else { MOST_NAMES };
-                    self.users.push(finder.users(self.extents[self.users.len()].0, most, deadline));
-                }
-            }
-            Err(error) => self.users.resize(self.extents.len().min(MOST_EXTENTS), Err(error)),
-        }
+    /// Start to look up the extents in the filesystem on `devices`, which has the UUID `fsid`.
+    pub fn start(&mut self, devices: Vec<PathBuf>, fsid: Uuid) {
+        let extents: Vec<DataExtent> = self.extents.iter().take(MOST_EXTENTS).map(|&(extent, _)| extent).collect();
+        let (sender, receiver) = channel();
+        let wanted = Arc::new(());
+        let is_wanted: Weak<()> = Arc::downgrade(&wanted);
+        thread::spawn(move || look_up(&devices, fsid, &extents, &sender, &|| is_wanted.strong_count() > 0));
+        self.thread = Some((receiver, wanted));
     }
 
-    /// Which files use `extent`, if that was looked up.
-    pub fn of(&self, extent: DataExtent) -> Option<&Result<Option<Users>, String>> {
+    /// Take what the thread found since the last time. Returns whether that is something.
+    pub fn receive(&mut self) -> bool {
+        let Some((receiver, _)) = &self.thread else {
+            return false;
+        };
+        let before = self.users.len();
+        let has_ended = loop {
+            match receiver.try_recv() {
+                Ok(found) => self.users.push(found),
+                Err(error) => break error == TryRecvError::Disconnected,
+            }
+        };
+        if has_ended && !self.is_done() {
+            let error = self.users.last().and_then(|found| found.clone().err()).unwrap_or("the lookup ended too early".to_string());
+            self.users.resize(self.extents.len().min(MOST_EXTENTS), Err(error));
+        }
+        self.users.len() > before
+    }
+
+    /// Which files use `extent`, if that was looked up. Only the first extent has more than one name.
+    pub fn of(&self, extent: DataExtent) -> Option<&Found> {
         self.users.get(self.extents.iter().position(|&(other, _)| other == extent)?)
     }
 
@@ -340,7 +413,11 @@ impl Files {
         let mut rest = Rest::default();
         for (index, &(_, bytes)) in self.extents.iter().enumerate() {
             let place = match self.users.get(index) {
-                Some(Ok(Some(users))) => users.names.first().map_or(&mut rest.nameless, |name| names.entry(name).or_default()),
+                Some(Ok(Some(Users { names: found, has_more }))) => match found.first() {
+                    Some(name) => names.entry(name).or_default(),
+                    None if *has_more => &mut rest.failed,
+                    None => &mut rest.nameless,
+                },
                 Some(Ok(None)) => &mut rest.gone,
                 Some(Err(_)) => &mut rest.failed,
                 None => &mut rest.unknown,

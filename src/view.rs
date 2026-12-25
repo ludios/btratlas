@@ -1,7 +1,7 @@
 //! The viewer: the map on the terminal, and what the keys and the mouse do.
 
 use crate::coloring::{Color, Coloring, Painting, Subject, amount, paint};
-use crate::lookup::Files;
+use crate::lookup::{DataExtent, Files};
 use crate::map::{Address, Camera, Frame, Layout, Size, Space};
 use crate::model::Scan;
 use crate::panel::{self, Action, Place, data_extent, span};
@@ -26,10 +26,16 @@ const NOWHERE: Color = [0, 0, 0];
 /// The colors of the frames around the selection, and around its copies.
 const SELECTED: Color = [255, 255, 255];
 const COPY: Color = [255, 230, 0];
-/// How many milliseconds after the last input the names of files are looked up.
+/// How many milliseconds after the last input files are looked up, and how long to wait for the first that are found, and
+/// for more. In tmux, showing them makes the whole image be drawn again.
 const PAUSE: i32 = 200;
+const FIRST_FILES: i32 = 50;
+const MORE_FILES: i32 = 500;
 /// How often the viewer looks for new scans, in seconds.
 const REFRESH: u64 = 10;
+
+/// A square of a scan: the scan's file, and the square's first address and length.
+type PlaceKey = (PathBuf, Address, u64);
 
 /// What the viewer shows scans of.
 pub struct Source {
@@ -215,8 +221,7 @@ pub struct View {
     is_new_selection: bool,
     /// Which of SIDES the map's pixels have, or None for characters.
     side: Option<usize>,
-    /// The files in a square of a scan: the scan's file, and the square's first address and length.
-    files: Option<((PathBuf, Address, u64), Files)>,
+    files: Option<(PlaceKey, Files)>,
     painting: Option<(PaintingKey, Rc<Painting>)>,
     picture: Option<(PictureKey, Picture)>,
 }
@@ -482,7 +487,8 @@ impl View {
     fn place<'a>(&'a self, scan: &'a Scan, painting: &'a Painting, layout: &'a Layout, camera: Camera) -> Option<Place<'a>> {
         let address = self.selected?;
         let square = layout.square_of(address, camera.zoom)?;
-        let is_same = |(path, start, length): &(PathBuf, Address, u64)| *path == self.entries[self.current].path && (*start, *length) == square;
+        let is_last = self.current == self.entries.len() - 1;
+        let is_same = |(path, start, length): &PlaceKey| is_last && *path == self.entries[self.current].path && (*start, *length) == square;
         let files = self.files.as_ref().filter(|(key, _)| is_same(key)).map(|(_, files)| files);
         Some(Place { scan, layout, painting, address, square, files })
     }
@@ -732,7 +738,9 @@ impl View {
             Action::Move(_, down) => self.page_offset = self.page_offset.saturating_add_signed(down as isize),
             Action::Scroll(lines) if self.page == Page::Map => self.panel_offset = self.panel_offset.saturating_add_signed(lines),
             Action::Scroll(lines) => self.page_offset = self.page_offset.saturating_add_signed(lines),
-            Action::Space | Action::Pixels | Action::Zoom(_) | Action::Usage(_) | Action::Redraw => {}
+            // The files can have other names by now.
+            Action::Redraw => self.files = None,
+            Action::Space | Action::Pixels | Action::Zoom(_) | Action::Usage(_) => {}
         }
         Ok(true)
     }
@@ -755,28 +763,45 @@ impl View {
             return Ok(None);
         };
         let key = (self.entries[self.current].path.clone(), start, length);
-        if self.files.as_ref().is_none_or(|(old, _)| *old != key) {
+        // Only the first extent has all of its names looked up, so that is the selected one, if it has data.
+        let logical = layout.logical(&scan, selected).unwrap_or(u64::MAX);
+        let is_selected = |(extent, _): &(DataExtent, u64)| (extent.address..extent.address + extent.length).contains(&logical);
+        let is_same = |old: &PlaceKey, files: &Files| *old == key && files.extents.iter().position(is_selected).is_none_or(|index| index == 0);
+        if self.files.as_ref().is_none_or(|(old, files)| !is_same(old, files)) {
             let overlaps = layout.extents_in(&scan, start, length);
             let mut extents: Vec<_> = overlaps.iter().filter_map(|overlap| {
                 let group = &scan.groups[overlap.group];
                 Some((data_extent(&scan, group, &group.extents[overlap.extent])?, overlap.bytes))
             }).collect();
-            // The selected one comes first, as the panel says more of it.
-            let logical = layout.logical(&scan, selected).unwrap_or(u64::MAX);
-            extents.sort_by_key(|(extent, _)| !(extent.address..extent.address + extent.length).contains(&logical));
+            extents.sort_by_key(|extent| !is_selected(extent));
             self.files = Some((key, Files::new(extents)));
         }
         Ok(self.files.as_mut().map(|(_, files)| files).filter(|files| !files.is_done()))
     }
 
-    /// Look up more of the files in the selected square, if there are any that aren't yet.
-    fn look_up_files(&mut self, area: Area) -> Result<(), String> {
+    /// Take the files that were found since the last time. Returns for how many milliseconds to wait for input before
+    /// the next step: looking for more files, or starting to (`start_lookup`), or drawing the ones that were found.
+    fn patience(&mut self, area: Area) -> Result<i32, String> {
+        let Some(files) = self.unknown_files(area)? else {
+            return Ok(1000);
+        };
+        if !files.is_started() {
+            return Ok(PAUSE);
+        }
+        let had_begun = files.has_begun();
+        if !files.receive() {
+            return Ok(if had_begun { MORE_FILES } else { FIRST_FILES });
+        }
+        self.is_new_selection |= !had_begun;
+        Ok(0)
+    }
+
+    /// Start to look up the files in the selected square, if that is possible and wasn't done yet.
+    fn start_lookup(&mut self, area: Area) -> Result<(), String> {
         let devices = self.devices.clone().unwrap_or_default();
         let fsid = self.entries[self.current].outline.fsid;
-        if let Some(files) = self.unknown_files(area)? {
-            let is_first = !files.has_begun();
-            files.look_up(&devices, fsid);
-            self.is_new_selection |= is_first;
+        if let Some(files) = self.unknown_files(area)?.filter(|files| !files.is_started()) {
+            files.start(devices, fsid);
         }
         Ok(())
     }
@@ -921,12 +946,11 @@ pub fn show(source: Source, side: Option<usize>) -> Result<Option<usize>, String
         let inputs = match waiting.take().filter(|inputs| !inputs.is_empty()) {
             Some(inputs) => inputs,
             None => {
-                let patience = view.unknown_files(area)?.map_or(1000, |files| if files.has_begun() { 0 } else { PAUSE });
-                let Some(inputs) = terminal.inputs(patience) else {
+                let Some(inputs) = terminal.inputs(view.patience(area)?) else {
                     return Ok(view.side);
                 };
                 if inputs.is_empty() {
-                    view.look_up_files(area)?;
+                    view.start_lookup(area)?;
                 }
                 inputs
             }

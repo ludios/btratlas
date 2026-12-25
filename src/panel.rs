@@ -420,7 +420,7 @@ impl Place<'_> {
             rows.extend(long_fact(width, if index == 0 { "Files" } else { "" }, name));
         }
         if users.names.is_empty() {
-            rows.push(fact(width, "Files", "none with a name"));
+            rows.push(fact(width, "Files", if users.has_more { "none found, but there may be some" } else { "none with a name" }));
         } else if users.has_more {
             rows.push(fact(width, "", "and more"));
         }

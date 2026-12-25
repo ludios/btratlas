@@ -54,7 +54,7 @@ If a filesystem was copied or rolled back, and both histories were scanned on th
 
 ## Scan files
 
-A scan is one file, `/var/lib/btrview/FSID/TIME.scan`, readable by root only. It has every free range and every extent that the scan read, not a summary of them, so an old scan can be zoomed like a new one. The numbers of each chunk's extents are in columns, which are compressed together with zstd. The file begins with an outline (devices, chunks with how much of each is used, trees), which can be read alone; the extents of each chunk follow. It also has the version of its format, and is written under another name until it is complete. For the desktop above that is about 20 MB per scan.
+A scan is one file, `/var/lib/btrview/FSID/TIME.scan`, or `~/.local/state/btrview/FSID/TIME.scan` if the user isn't root (or in `$XDG_STATE_HOME`), readable by that user only. It has every free range and every extent that the scan read, not a summary of them, so an old scan can be zoomed like a new one. The numbers of each chunk's extents are in columns, which are compressed together with zstd. The file begins with an outline (devices, chunks with how much of each is used, trees), which can be read alone; the extents of each chunk follow. It also has the version of its format, and is written under another name until it is complete. For the desktop above that is about 20 MB per scan.
 
 Each file stands alone: deleting one never harms another. (Rejected: storing each chunk once under its hash, shared by the scans in which it is the same. In an hour, a third of the desktop's chunks change, so that would save about two thirds, but it needs a garbage collector, and copying a scan elsewhere is no longer copying a file.)
 
@@ -116,9 +116,9 @@ A click selects a place in the square under the mouse: the first one of the exte
 If the newest scan is shown, and btrview can read the devices, the panel also names files, which it looks up in the trees once the user has done nothing for 0.2 s:
 
 - All files that use the extent, up to 20. The extent's references name the subvolume that wrote them, or a leaf that several subvolumes share, but not the snapshots that have the same leaf. So btrview tries each file's inode in every subvolume.
-- A table of the files that have the most of the square, if it has more than one extent. The extents are looked up one after the other, those with the most of the square first, up to 2000, in turns of 0.2 s, between which the viewer does what the user asked for. An extent that several files share counts for one of them.
+- A table of the files that have the most of the square, if it has more than one extent. A thread looks the extents up one after the other, those with the most of the square first, up to 2000, and stops when the user selects another square. If something can't be read, it opens the filesystem again, up to twice: blocks that were in use when it opened the filesystem can be overwritten while it changes. An extent that several files share counts for one of them.
 
-An extent that isn't there any more, by its length and generation, is listed as gone since the scan. Control characters in names are escaped.
+Files can be renamed later, so Ctrl-L looks them up again. An extent that isn't there any more, by its length and generation, is listed as gone since the scan. Control characters in names are escaped.
 
 The arrow keys move the selection by a square, and the map with it when it reaches the edge. The wheel zooms at the mouse, `+` and `-` at the selection, dragging moves the map, and `Home` shows all of it. Everything that the mouse does has a key, except choosing any place at once.
 

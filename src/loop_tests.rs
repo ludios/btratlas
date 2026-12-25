@@ -12,7 +12,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const SECTOR: usize = 4096;
 const MIB: usize = 1 << 20;
@@ -153,7 +153,7 @@ fn names(mounted: &Mounted, scan: &Scan, addresses: &[u64]) -> Vec<Vec<String>> 
     let names = addresses.iter().map(|&address| {
         let group = scan.group_at(address).expect("a group has the extent");
         let extent = extent_at(group, ((address - group.start) / SECTOR as u64) as u32).expect("the extent is there");
-        let users = finder.users(data_extent(scan, group, extent).expect("it has data"), 20, Instant::now() + Duration::from_secs(10));
+        let users = finder.users(data_extent(scan, group, extent).expect("it has data"), 20, &|| true);
         let users = users.expect("the filesystem can be read").expect("the extent is still there");
         assert!(!users.has_more);
         let mut names = users.names;
