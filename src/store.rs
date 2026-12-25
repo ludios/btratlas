@@ -15,7 +15,7 @@ use std::time::Duration;
 
 /// What a scan file begins with. The last byte is the version of the format.
 const MAGIC: [u8; 9] = *b"btratlas\x02";
-/// Where the outline begins, after MAGIC and its length.
+/// Where the outline begins: after MAGIC and the length of the outline.
 const OUTLINE: usize = MAGIC.len() + size_of::<u64>();
 /// The most that a compressed part can have when not compressed, so that a damaged file can't take
 /// all memory. A block group of 10 GiB in extents of 4 KiB has less.
@@ -418,14 +418,19 @@ fn encode(scan: &Scan) -> Vec<u8> {
     file
 }
 
-/// The compressed outline of the scan file that begins with `file`, and what comes after it.
-fn split_outline(file: &[u8]) -> Damaged<(&[u8], &[u8])> {
+/// How many bytes the outline of the scan file that begins with `file` has, compressed.
+fn outline_length(file: &[u8]) -> Damaged<u64> {
     let (magic, rest) = file.split_at_checked(MAGIC.len()).ok_or("it is too short")?;
     if magic != MAGIC {
         return Err("it isn't a scan file of this version of btratlas");
     }
-    let (length, rest) = rest.split_first_chunk().ok_or("it is too short")?;
-    usize::try_from(u64::from_le_bytes(*length)).ok().and_then(|length| rest.split_at_checked(length)).ok_or("it is cut short")
+    rest.first_chunk().map(|length| u64::from_le_bytes(*length)).ok_or("it is too short")
+}
+
+/// The compressed outline of the scan file that begins with `file`, and what comes after it.
+fn split_outline(file: &[u8]) -> Damaged<(&[u8], &[u8])> {
+    let length = outline_length(file)?;
+    usize::try_from(length).ok().and_then(|length| file[OUTLINE..].split_at_checked(length)).ok_or("it is cut short")
 }
 
 /// Decode a whole scan file.
@@ -461,17 +466,14 @@ pub fn read(path: &Path) -> Result<Scan, String> {
 /// free ranges.
 pub fn read_outline(path: &Path) -> Result<Scan, String> {
     let explain = |error| format!("can't read {}: {error}", path.display());
+    let damaged = |error| format!("{}: {error}", path.display());
     let mut file = File::open(path).map_err(explain)?;
     let mut bytes = Vec::new();
-    // Most outlines are smaller than this; the rest of a larger one is read next.
-    Read::take(&mut file, 256 << 10).read_to_end(&mut bytes).map_err(explain)?;
-    if let Some(length) = bytes.get(MAGIC.len()..OUTLINE).filter(|_| bytes.starts_with(&MAGIC)) {
-        let length = u64::from_le_bytes(length.try_into().unwrap()).min(MOST as u64);
-        let missing = length.saturating_add(OUTLINE as u64).saturating_sub(bytes.len() as u64);
-        file.take(missing).read_to_end(&mut bytes).map_err(explain)?;
-    }
-    let outline = split_outline(&bytes).and_then(|(outline, _)| decode_outline(outline));
-    outline.map(|(scan, _)| scan).map_err(|error| format!("{}: {error}", path.display()))
+    Read::take(&mut file, OUTLINE as u64).read_to_end(&mut bytes).map_err(explain)?;
+    let length = outline_length(&bytes).map_err(damaged)?;
+    file.take(length).read_to_end(&mut bytes).map_err(explain)?;
+    let (scan, _) = split_outline(&bytes).and_then(|(outline, _)| decode_outline(outline)).map_err(damaged)?;
+    Ok(scan)
 }
 
 /// Write `scan` to the file `path`, which only its owner can read. A reader never sees a part of it, unless `path` is
@@ -538,6 +540,7 @@ pub fn thin(directory: &Path, now: Duration) -> Result<usize, String> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::image_tests::Directory;
 
     /// A scan with every kind of extent, and numbers of many sizes.
     pub fn example() -> Scan {
@@ -583,20 +586,21 @@ pub mod tests {
     }
 
     #[test]
-    fn an_outline_of_any_size_can_be_read_alone() {
-        let directory = crate::image_tests::Directory::new();
-        // The second one is longer than what is read at first.
-        for owners in [2, 60_000] {
-            let mut scan = example();
-            scan.owners = (0..owners).map(|index: u64| index.wrapping_mul(0x9e37_79b9_7f4a_7c15)).collect();
-            let path = directory.0.join(format!("{owners}.scan"));
-            write(&scan, &path).expect("the scan can be written");
-            for group in &mut scan.groups {
-                group.extents.clear();
-                group.free.clear();
-            }
-            assert!(read_outline(&path).expect("the outline can be read") == scan);
+    fn an_outline_can_be_read_alone() {
+        let directory = Directory::new();
+        let path = directory.0.join("1.scan");
+        let mut scan = example();
+        let file = encode(&scan);
+        let (outline, groups) = split_outline(&file).expect("the file is whole");
+        assert!(!groups.is_empty());
+        std::fs::write(&path, &file[..OUTLINE + outline.len()]).expect("the file can be written");
+        for group in &mut scan.groups {
+            group.extents.clear();
+            group.free.clear();
         }
+        assert_eq!(read_outline(&path), Ok(scan));
+        std::fs::write(&path, &file[..OUTLINE + outline.len() - 1]).expect("the file can be written");
+        assert!(read_outline(&path).is_err_and(|error| error.ends_with("it is cut short")));
     }
 
     #[test]
