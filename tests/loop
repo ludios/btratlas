@@ -8,7 +8,7 @@ cd "$(dirname "$0")/.."
 # Not in a pipeline, which would hide that it failed.
 built=$(cargo test --no-run --message-format=json-render-diagnostics)
 binary=$(printf '%s\n' "$built" | jq -r 'select(.executable != null and .profile.test) | .executable')
-remote=$(ssh "$host" mktemp -d /dev/shm/btrview-loop-tests.XXXXXXXXXX)
+remote=$(ssh "$host" mktemp -d /dev/shm/btratlas-loop-tests.XXXXXXXXXX)
 trap 'ssh "$host" "rm -r $remote"' EXIT
 scp -q "$binary" "$host:$remote/tests"
 ssh "$host" "TMPDIR=/dev/shm $remote/tests --ignored --skip time_of_each_step $*"

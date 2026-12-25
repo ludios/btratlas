@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Make a filesystem of made-up files, for screenshots: tools/demo IMAGE MOUNT-POINT BTRVIEW, as root.
+"""Make a filesystem of made-up files, for screenshots: tools/demo IMAGE MOUNT-POINT BTRATLAS, as root.
 
 It is in the new file IMAGE, of up to 14 GiB (/dev/shm is a good place), and stays mounted at the directory MOUNT-POINT.
 In six rounds, this deletes some files, writes others, and changes parts of large ones, and then makes a scan with the
-program BTRVIEW. To take it away again: umount MOUNT-POINT, and delete IMAGE and the scans, whose paths are printed.
+program BTRATLAS. To take it away again: umount MOUNT-POINT, and delete IMAGE and the scans, whose paths are printed.
 """
 
 import os
@@ -76,7 +76,7 @@ def age(top, number):
 def main():
     if len(sys.argv) != 4:
         sys.exit(__doc__)
-    image, top, btrview = sys.argv[1:]
+    image, top, btratlas = sys.argv[1:]
     with open(image, "xb") as file:
         file.truncate(14 << 30)
     run("mkfs.btrfs", "-q", "-L", "demo", image)
@@ -90,7 +90,7 @@ def main():
         # Until the deleted snapshot is gone.
         run("btrfs", "-q", "subvolume", "sync", top)
         run("sync", "-f", top)
-        run(btrview, "scan", "--seconds", "2", top)
+        run(btratlas, "scan", "--seconds", "2", top)
 
 
 if __name__ == "__main__":

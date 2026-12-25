@@ -529,7 +529,7 @@ pub fn help(coloring: Coloring, width: usize) -> Vec<Row> {
     add(BOLD, "The map");
     let map = [
         "Each tile is a range of addresses, as long as most chunks are: usually 1 GiB. Inside, the addresses follow a Hilbert curve from the top left corner to the top right one, so what is close on the disk is close on the map. Zooming in cuts each square into four, until it is one sector. A square has the average color of what is in it.",
-        "The panel names the files that use the selected extent, and those that have the most of the selected square. If several files share an extent, the square's table counts it for one of them. The names come from the filesystem as it is now, so only the newest scan has them. btrview has to read the devices for this, which usually only root can do.",
+        "The panel names the files that use the selected extent, and those that have the most of the selected square. If several files share an extent, the square's table counts it for one of them. The names come from the filesystem as it is now, so only the newest scan has them. btratlas has to read the devices for this, which usually only root can do.",
     ];
     for paragraph in map {
         for line in wrap(paragraph, width.clamp(2, 100)) {

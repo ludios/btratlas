@@ -1,6 +1,6 @@
-# btrview
+# btratlas
 
-btrview shows a whole [btrfs](https://btrfs.readthedocs.io/en/latest/Introduction.html) filesystem as a map in the terminal: where on the disk its metadata, its data and its free space are, and what is at any place that you click. A scan takes about 5 seconds, also on a disk of several terabytes, because it reads metadata and hardly any data. btrview keeps the scans, so that you can step through what the filesystem was like before.
+btratlas shows a whole [btrfs](https://btrfs.readthedocs.io/en/latest/Introduction.html) filesystem as a map in the terminal: where on the disk its metadata, its data and its free space are, and what is at any place that you click. A scan takes about 5 seconds, also on a disk of several terabytes, because it reads metadata and hardly any data. btratlas keeps the scans, so that you can step through what the filesystem was like before.
 
 These pictures are of a filesystem that was made up for them:
 
@@ -12,7 +12,7 @@ What changed since the scan before:
 
 ## Words
 
-These are btrfs's own; the pages behind `?` in btrview explain more of them.
+These are btrfs's own; the pages behind `?` in btratlas explain more of them.
 
 - btrfs gives out the space of its devices in *chunks*, which usually have 1 GiB. A chunk is for data or for metadata, and is stored once, or in several copies on one device or on several.
 - In a chunk, btrfs allocates *extents*. An extent is a piece of a file's data, or a block of metadata. Files and snapshots can share an extent.
@@ -20,27 +20,27 @@ These are btrfs's own; the pages behind `?` in btrview explain more of them.
 
 ## Requirements
 
-- Linux, and root, because btrview reads the filesystem's devices directly. It never writes to them.
+- Linux, and root, because btratlas reads the filesystem's devices directly. It never writes to them.
 - A terminal with 24-bit color. The map is sharper in one that can show [sixels](https://en.wikipedia.org/wiki/Sixel), such as foot, Konsole, or `xterm -ti vt340`.
 - Memory for a scan and for the viewer: a scan of a filesystem with 10 million extents took 1.7 GB.
 
-btrview refuses filesystems with a feature that it doesn't know, and those that are on zoned devices.
+btratlas refuses filesystems with a feature that it doesn't know, and those that are on zoned devices.
 
 ## Running
 
 	cargo build --release
-	sudo cp target/release/btrview /usr/local/bin/
-	sudo btrview /
+	sudo cp target/release/btratlas /usr/local/bin/
+	sudo btratlas /
 
-`btrview` takes a directory on a mounted btrfs filesystem, `/` if you don't name one. If there are no scans of the filesystem yet, it makes one, and then it shows the newest. `sudo btrview scan /` makes another one, and an open viewer shows it about 10 seconds later. For a filesystem that isn't mounted, name all of its devices or image files instead of a directory.
+`btratlas` takes a directory on a mounted btrfs filesystem, `/` if you don't name one. If there are no scans of the filesystem yet, it makes one, and then it shows the newest. `sudo btratlas scan /` makes another one, and an open viewer shows it about 10 seconds later. For a filesystem that isn't mounted, name all of its devices or image files instead of a directory.
 
 To scan every hour, install the timer, after setting the path of your filesystem in the service:
 
-	sudo cp docs/btrview.service docs/btrview.timer /etc/systemd/system/
+	sudo cp docs/btratlas.service docs/btratlas.timer /etc/systemd/system/
 	sudo systemctl daemon-reload
-	sudo systemctl enable --now btrview.timer
+	sudo systemctl enable --now btratlas.timer
 
-On NixOS, import [docs/btrview.nix](docs/btrview.nix) instead.
+On NixOS, import [docs/btratlas.nix](docs/btratlas.nix) instead.
 
 ## Reading the map
 
@@ -76,9 +76,9 @@ The number keys, `o` and `t` switch between *colorings*, or click on their names
 
 A scan takes about as long as `--seconds` says, 5 by default. It always finds where chunks and free space are. On a large filesystem, the time may not be enough to read about all extents, so what the scan didn't get to is shown as "not read by the scan". Entropy, and what zstd would save, are estimates from 16 KiB at a random place in each extent. A later scan takes over what the last one found out about extents that are still there, so the scans know more over time.
 
-Scans are in `/var/lib/btrview` (or in `~/.local/state/btrview`, if you aren't root), in files that only you can read, of about 2 bytes for each extent. They don't have any names of files. btrview keeps all scans of the last 2 days, then one for each day, and after 60 days one for each week.
+Scans are in `/var/lib/btratlas` (or in `~/.local/state/btratlas`, if you aren't root), in files that only you can read, of about 2 bytes for each extent. They don't have any names of files. btratlas keeps all scans of the last 2 days, then one for each day, and after 60 days one for each week.
 
-Copies of data are found by their checksums, so btrview doesn't find those that are compressed differently, or that have no checksums.
+Copies of data are found by their checksums, so btratlas doesn't find those that are compressed differently, or that have no checksums.
 
 ## Development
 

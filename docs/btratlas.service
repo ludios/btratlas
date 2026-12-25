@@ -1,11 +1,11 @@
 [Unit]
-Description=Scan a btrfs filesystem for btrview
+Description=Scan a btrfs filesystem for btratlas
 
 [Service]
 Type=oneshot
 # / is the filesystem's mount point. For each other filesystem, add a line that begins with ExecStart=- (with the hyphen, the
 # next ones are scanned even if this one can't be).
-ExecStart=/usr/local/bin/btrview scan /
+ExecStart=/usr/local/bin/btratlas scan /
 Nice=10
 IOSchedulingClass=idle
-# Needs root, to read the filesystem's devices. The scans are in /var/lib/btrview.
+# Needs root, to read the filesystem's devices. The scans are in /var/lib/btratlas.

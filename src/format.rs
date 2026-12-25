@@ -28,7 +28,7 @@ pub fn kept_ranges(first: u64) -> impl Iterator<Item = Range<u64>> {
     std::iter::once(start).chain(SUPERBLOCKS[1..].iter().map(|&start| start..start + STRIPE))
 }
 
-/// The IDs of the btrees that btrview names. A subvolume's tree has FS_TREE, or an ID from
+/// The IDs of the btrees that btratlas names. A subvolume's tree has FS_TREE, or an ID from
 /// FIRST_FREE to LAST_FREE.
 pub mod tree {
     pub const ROOT: u64 = 1;
@@ -86,7 +86,7 @@ pub mod item {
     pub const CHUNK: u8 = 228;
 }
 
-/// The bits of the superblock's `incompat_flags` that btrview knows how to read past. Not among
+/// The bits of the superblock's `incompat_flags` that btratlas knows how to read past. Not among
 /// them are ZONED (bit 12), whose superblocks are elsewhere; and EXTENT_TREE_V2 (13),
 /// RAID_STRIPE_TREE (14) and REMAP_TREE (17), with which other trees tell where data is.
 const KNOWN_INCOMPAT: u64 = 0xfff | 1 << 16;
@@ -221,7 +221,7 @@ impl Superblock {
         }
         let checksum_type = u16_at(bytes, 196);
         if checksum_size(checksum_type).is_none() {
-            return Err(format!("its checksums are of a type that btrview doesn't know (csum_type {checksum_type})"));
+            return Err(format!("its checksums are of a type that btratlas doesn't know (csum_type {checksum_type})"));
         }
         if !checksum_matches(bytes, checksum_type) {
             return Err("its superblock's checksum is wrong".to_string());
@@ -231,7 +231,7 @@ impl Superblock {
         }
         let incompat = u64_at(bytes, 188);
         if incompat & !KNOWN_INCOMPAT != 0 {
-            return Err(format!("it uses features that btrview doesn't know (incompat_flags {:#x})", incompat & !KNOWN_INCOMPAT));
+            return Err(format!("it uses features that btratlas doesn't know (incompat_flags {:#x})", incompat & !KNOWN_INCOMPAT));
         }
         if u64_at(bytes, 56) & CHANGING != 0 {
             return Err("btrfstune is converting it, or was interrupted".to_string());

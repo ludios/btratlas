@@ -1,6 +1,6 @@
-# btrview
+# btratlas
 
-btrview shows a whole btrfs filesystem as a map in the terminal: which places on the disk hold metadata, data or nothing, and what the data there is like. It keeps its scans, so that `<` and `>` step through what the filesystem was like before.
+btratlas shows a whole btrfs filesystem as a map in the terminal: which places on the disk hold metadata, data or nothing, and what the data there is like. It keeps its scans, so that `<` and `>` step through what the filesystem was like before.
 
 This is the design. README.md is the documentation for users.
 
@@ -17,11 +17,11 @@ Decided by the user on 2026-12-25: the map is in the terminal, with a mouse, and
 
 btrfs's own: a *chunk* is a range of logical addresses, usually 1 GiB, that btrfs placed on one or more devices. A chunk and its *block group* are the same range: the chunk says where it is on the devices, and the block group how much of it is used. An *extent* is a range within a chunk that was allocated at once: a piece of a file's data, or one block of a btree. A *generation* is the number of the transaction that wrote something.
 
-btrview's own: a *square* is the smallest thing on the map. A *tile* is a larger square made of them, which usually has one chunk.
+btratlas's own: a *square* is the smallest thing on the map. A *tile* is a larger square made of them, which usually has one chunk.
 
 ## What a scan reads
 
-btrview reads the btrees straight from the devices, around the page cache, instead of asking the kernel through ioctls. That works on a mounted filesystem, on one that isn't mounted, and on an image file. What it sees is the last transaction that btrfs finished: up to 30 s old, and without what was only synced to the log trees since. Measured on a desktop's busy NVMe SSD with dm-crypt (1.9 TB, 685 GB of data in 8.7 million extents, 33 million files):
+btratlas reads the btrees straight from the devices, around the page cache, instead of asking the kernel through ioctls. That works on a mounted filesystem, on one that isn't mounted, and on an image file. What it sees is the last transaction that btrfs finished: up to 30 s old, and without what was only synced to the log trees since. Measured on a desktop's busy NVMe SSD with dm-crypt (1.9 TB, 685 GB of data in 8.7 million extents, 33 million files):
 
 | What | Tells | Size | Time |
 |---|---|---|---|
@@ -36,9 +36,9 @@ btrview reads the btrees straight from the devices, around the page cache, inste
 
 The first three rows are always read whole, even if that takes longer than the time limit (`--seconds`, 5 by default). The others are read in this order, each in random order, until a part of the limit is over: the extent tree until 40%, the checksum tree until 60%, the files' leaves until 75%, the random leaves until 80%, and the samples until the end. So what a first scan read is a fair sample of the tree's leaves. What wasn't reached is shown as unknown, never as zero; that includes places that are neither free nor in an extent that was read.
 
-Older filesystems can lack two of the trees. Without a block group tree, the block groups are in the extent tree, and btrview reads the leaves that have them. Without a free space tree, what is free is what no extent has, so then the extent tree is read whole too.
+Older filesystems can lack two of the trees. Without a block group tree, the block groups are in the extent tree, and btratlas reads the leaves that have them. Without a free space tree, what is free is what no extent has, so then the extent tree is read whole too.
 
-**Reading a filesystem that changes.** btrfs never overwrites a tree block that the last superblock leads to; it reuses a freed one only after a later superblock was written. Each pointer in a tree has the generation of the block that it points to. btrview compares it, the block's address, level, UUID and checksum, so it notices a reused block. If a copy of a block is wrong or can't be read, btrview reads the other copies. If all are wrong, and the block belongs to the first three rows, the scan starts again if there is a newer superblock by then, up to four times; otherwise the filesystem is damaged, and the scan fails. If the block is a leaf of the others, what it would have told is unknown. So is what lies below a block of a subvolume that is being deleted, because btrfs frees those blocks bit by bit.
+**Reading a filesystem that changes.** btrfs never overwrites a tree block that the last superblock leads to; it reuses a freed one only after a later superblock was written. Each pointer in a tree has the generation of the block that it points to. btratlas compares it, the block's address, level, UUID and checksum, so it notices a reused block. If a copy of a block is wrong or can't be read, btratlas reads the other copies. If all are wrong, and the block belongs to the first three rows, the scan starts again if there is a newer superblock by then, up to four times; otherwise the filesystem is damaged, and the scan fails. If the block is a leaf of the others, what it would have told is unknown. So is what lies below a block of a subvolume that is being deleted, because btrfs frees those blocks bit by bit.
 
 Samples of data can't be checked like that. If an extent is freed during a scan, and its place is written again within the same seconds, its sample is of the wrong data.
 
@@ -48,26 +48,26 @@ Samples of data can't be checked like that. If an extent is freed during a scan,
 - the contents of data without checksums, which can be written in place;
 - whether preallocated space was written to.
 
-If a filesystem was copied or rolled back, and both histories were scanned on the same machine, an extent of one can be taken for an extent of the other. btrview doesn't notice that.
+If a filesystem was copied or rolled back, and both histories were scanned on the same machine, an extent of one can be taken for an extent of the other. btratlas doesn't notice that.
 
-**Refused**, with an error that says why: zoned filesystems, and those with the extent tree v2, the RAID stripe tree, the remap tree, or any feature that btrview doesn't know; and those that `btrfstune` is converting.
+**Refused**, with an error that says why: zoned filesystems, and those with the extent tree v2, the RAID stripe tree, the remap tree, or any feature that btratlas doesn't know; and those that `btrfstune` is converting.
 
 ## Scan files
 
-A scan is one file, `/var/lib/btrview/FSID/TIME.scan`, or `~/.local/state/btrview/FSID/TIME.scan` if the user isn't root (or in `$XDG_STATE_HOME`), readable by that user only. It has every free range and every extent that the scan read, not a summary of them, so an old scan can be zoomed like a new one. The numbers of each chunk's extents are in columns, which are compressed together with zstd. The file begins with an outline (devices, chunks with how much of each is used, trees), which can be read alone; the extents of each chunk follow. It also has the version of its format, and is written under another name until it is complete. For the desktop above that is about 20 MB per scan.
+A scan is one file, `/var/lib/btratlas/FSID/TIME.scan`, or `~/.local/state/btratlas/FSID/TIME.scan` if the user isn't root (or in `$XDG_STATE_HOME`), readable by that user only. It has every free range and every extent that the scan read, not a summary of them, so an old scan can be zoomed like a new one. The numbers of each chunk's extents are in columns, which are compressed together with zstd. The file begins with an outline (devices, chunks with how much of each is used, trees), which can be read alone; the extents of each chunk follow. It also has the version of its format, and is written under another name until it is complete. For the desktop above that is about 20 MB per scan.
 
 Each file stands alone: deleting one never harms another. (Rejected: storing each chunk once under its hash, shared by the scans in which it is the same. In an hour, a third of the desktop's chunks change, so that would save about two thirds, but it needs a garbage collector, and copying a scan elsewhere is no longer copying a file.)
 
-After a scan, `btrview scan` deletes the scans that it no longer needs: it keeps all of the last 2 days, then the first of each day for 60 days, then the first of each week. `--output` writes the scan to that file only, and deletes nothing.
+After a scan, `btratlas scan` deletes the scans that it no longer needs: it keeps all of the last 2 days, then the first of each day for 60 days, then the first of each week. `--output` writes the scan to that file only, and deletes nothing.
 
 ## Commands
 
-	btrview scan [--seconds N] [--output FILE] [PATH...]
-	btrview [PATH...]
+	btratlas scan [--seconds N] [--output FILE] [PATH...]
+	btratlas [PATH...]
 
-PATH is a directory on a mounted btrfs filesystem (`/` by default), or a device, or all devices or image files of a filesystem that isn't mounted. `btrview` opens the viewer on the filesystem's scans; it makes one first if there are none. PATH can also be files that `btrview scan` wrote, for a look at scans from another machine.
+PATH is a directory on a mounted btrfs filesystem (`/` by default), or a device, or all devices or image files of a filesystem that isn't mounted. `btratlas` opens the viewer on the filesystem's scans; it makes one first if there are none. PATH can also be files that `btratlas scan` wrote, for a look at scans from another machine.
 
-`docs/btrview.service` and `docs/btrview.timer` scan once an hour, and so does the NixOS module `docs/btrview.nix`.
+`docs/btratlas.service` and `docs/btratlas.timer` scan once an hour, and so does the NixOS module `docs/btratlas.nix`.
 
 ## The map
 
@@ -84,7 +84,7 @@ Inside a tile, the addresses follow a Hilbert curve: it goes through all squares
 
 A square has the average color of its sectors, as an average of light and not of the numbers that sRGB has for it. So one rule covers every zoom: a zoomed-out map is a blurred zoomed-in one. A tile is rarely a power of two of pixels wide, so there can be up to twice as many squares as pixels in each direction, and then a pixel is the average of the squares that it covers.
 
-The map is drawn with sixels where the terminal has them, with pixels that are 1, 2, 3, 4 or 6 of the terminal's wide, and otherwise with half blocks: two pixels of the map to a character. `p` goes through these and is remembered, in `~/.config/btrview/pixels`. The map keeps its place, and about its size, when they change or the terminal does.
+The map is drawn with sixels where the terminal has them, with pixels that are 1, 2, 3, 4 or 6 of the terminal's wide, and otherwise with half blocks: two pixels of the map to a character. `p` goes through these and is remembered, in `~/.config/btratlas/pixels`. The map keeps its place, and about its size, when they change or the terminal does.
 
 ## Colorings
 
@@ -113,9 +113,9 @@ On a terminal with 100 columns or more, the panel is to the left of the map, and
 
 A click selects a place in the square under the mouse: the first one of the extent that has the most of the square. The panel shows which classes the square's sectors have, as its color is only their average; its device and logical address; its chunk (profile, fullness, number of extents, longest free range); and its extent: length, age, references, compression, samples, dead parts, tree and level. The other copies of the place (DUP, RAID1, RAID10) are marked on the map too. What a place doesn't have, such as an extent where it is free, the panel leaves out.
 
-If the newest scan is shown, and btrview can read the devices, the panel also names files, which it looks up in the trees once the user has done nothing for 0.2 s:
+If the newest scan is shown, and btratlas can read the devices, the panel also names files, which it looks up in the trees once the user has done nothing for 0.2 s:
 
-- All files that use the extent, up to 20. The extent's references name the subvolume that wrote them, or a leaf that several subvolumes share, but not the snapshots that have the same leaf. So btrview tries each file's inode in every subvolume.
+- All files that use the extent, up to 20. The extent's references name the subvolume that wrote them, or a leaf that several subvolumes share, but not the snapshots that have the same leaf. So btratlas tries each file's inode in every subvolume.
 - A table of the files that have the most of the square, if it has more than one extent. A thread looks the extents up one after the other, those with the most of the square first, up to 2000, and stops when the user selects another square. If something can't be read, it opens the filesystem again, up to twice: blocks that were in use when it opened the filesystem can be overwritten while it changes. An extent that several files share counts for one of them.
 
 Files can be renamed later, so Ctrl-L looks them up again. An extent that isn't there any more, by its length and generation, is listed as gone since the scan. Control characters in names are escaped.

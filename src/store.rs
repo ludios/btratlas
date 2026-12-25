@@ -14,7 +14,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// What a scan file begins with. The last byte is the version of the format.
-const MAGIC: [u8; 8] = *b"btrview\x02";
+const MAGIC: [u8; 9] = *b"btratlas\x02";
+/// Where the outline begins, after MAGIC and its length.
+const OUTLINE: usize = MAGIC.len() + size_of::<u64>();
 /// The most that a compressed part can have when not compressed, so that a damaged file can't take
 /// all memory. A block group of 10 GiB in extents of 4 KiB has less.
 const MOST: usize = 256 << 20;
@@ -420,7 +422,7 @@ fn encode(scan: &Scan) -> Vec<u8> {
 fn split_outline(file: &[u8]) -> Damaged<(&[u8], &[u8])> {
     let (magic, rest) = file.split_at_checked(MAGIC.len()).ok_or("it is too short")?;
     if magic != MAGIC {
-        return Err("it isn't a scan file of this version of btrview");
+        return Err("it isn't a scan file of this version of btratlas");
     }
     let (length, rest) = rest.split_first_chunk().ok_or("it is too short")?;
     usize::try_from(u64::from_le_bytes(*length)).ok().and_then(|length| rest.split_at_checked(length)).ok_or("it is cut short")
@@ -442,7 +444,7 @@ fn decode(file: &[u8]) -> Damaged<Scan> {
     Ok(scan)
 }
 
-/// Whether `path` is a scan file, of any version of btrview.
+/// Whether `path` is a scan file, of any version of btratlas.
 pub fn is_scan(path: &Path) -> bool {
     let mut start = [0; MAGIC.len() - 1];
     let is_read = std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) && File::open(path).and_then(|mut file| file.read_exact(&mut start)).is_ok();
@@ -463,9 +465,9 @@ pub fn read_outline(path: &Path) -> Result<Scan, String> {
     let mut bytes = Vec::new();
     // Most outlines are smaller than this; the rest of a larger one is read next.
     Read::take(&mut file, 256 << 10).read_to_end(&mut bytes).map_err(explain)?;
-    if let Some(length) = bytes.get(8..16).filter(|_| bytes.starts_with(&MAGIC)) {
+    if let Some(length) = bytes.get(MAGIC.len()..OUTLINE).filter(|_| bytes.starts_with(&MAGIC)) {
         let length = u64::from_le_bytes(length.try_into().unwrap()).min(MOST as u64);
-        let missing = length.saturating_add(16).saturating_sub(bytes.len() as u64);
+        let missing = length.saturating_add(OUTLINE as u64).saturating_sub(bytes.len() as u64);
         file.take(missing).read_to_end(&mut bytes).map_err(explain)?;
     }
     let outline = split_outline(&bytes).and_then(|(outline, _)| decode_outline(outline));
@@ -578,6 +580,23 @@ pub mod tests {
         let scan = example();
         let file = encode(&scan);
         assert_eq!(decode(&file), Ok(scan));
+    }
+
+    #[test]
+    fn an_outline_of_any_size_can_be_read_alone() {
+        let directory = crate::image_tests::Directory::new();
+        // The second one is longer than what is read at first.
+        for owners in [2, 60_000] {
+            let mut scan = example();
+            scan.owners = (0..owners).map(|index: u64| index.wrapping_mul(0x9e37_79b9_7f4a_7c15)).collect();
+            let path = directory.0.join(format!("{owners}.scan"));
+            write(&scan, &path).expect("the scan can be written");
+            for group in &mut scan.groups {
+                group.extents.clear();
+                group.free.clear();
+            }
+            assert!(read_outline(&path).expect("the outline can be read") == scan);
+        }
     }
 
     #[test]

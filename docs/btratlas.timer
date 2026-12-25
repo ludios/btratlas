@@ -1,5 +1,5 @@
 [Unit]
-Description=Scan a btrfs filesystem for btrview every hour
+Description=Scan a btrfs filesystem for btratlas every hour
 
 [Timer]
 OnCalendar=hourly

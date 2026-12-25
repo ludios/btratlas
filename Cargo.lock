@@ -21,7 +21,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "btrview"
+name = "btratlas"
 version = "0.1.0"
 dependencies = [
  "blake2",

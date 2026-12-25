@@ -156,7 +156,7 @@ impl Filesystem {
         })?;
         for (key, data) in items.into_iter().flatten() {
             if key.kind == item::CHUNK {
-                let chunk = Chunk::decode(&data).ok_or_else(|| format!("the chunk at {} is damaged, or of a kind that btrview doesn't know", key.offset))?;
+                let chunk = Chunk::decode(&data).ok_or_else(|| format!("the chunk at {} is damaged, or of a kind that btratlas doesn't know", key.offset))?;
                 filesystem.chunks.insert(key.offset, chunk);
             } else if key.kind == item::DEV {
                 filesystem.device_items.push(DeviceItem::decode(&data).ok_or("a device's item is damaged")?);
@@ -176,7 +176,7 @@ impl Filesystem {
     /// with the last one's error.
     pub fn read<T>(&self, address: u64, length: usize, buffer: &mut Buffer, mut accept: impl FnMut(&[u8]) -> Result<T, String>) -> Result<T, String> {
         let (start, chunk) = self.chunk_at(address).ok_or_else(|| format!("no chunk has the address {address}"))?;
-        let mut result = Err(format!("the device with the address {address} is missing: the filesystem has {}, and btrview {}", self.superblock.device_count, self.devices.len()));
+        let mut result = Err(format!("the device with the address {address} is missing: the filesystem has {}, and btratlas {}", self.superblock.device_count, self.devices.len()));
         for (id, physical) in chunk.places(address - start) {
             let Some(device) = self.devices.get(&id) else {
                 continue;

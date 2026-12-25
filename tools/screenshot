@@ -4,7 +4,7 @@
 # Each STEP is something to do before that: key:NAME, click:X,Y, up:X,Y or down:X,Y (the wheel), wait:SECONDS, or
 # shot:FILE for another screenshot. X and Y are in pixels. It needs Xvfb, xterm, xdotool, and ImageMagick's import.
 #
-#   tools/screenshot changes.png 146x46 'ssh -t root@HOST btrview /mnt' key:6 click:900,330 wait:2
+#   tools/screenshot changes.png 146x46 'ssh -t root@HOST btratlas /mnt' key:6 click:900,330 wait:2
 set -eu
 output=$1; size=$2; command=$3; shift 3
 display=$(mktemp)

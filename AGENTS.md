@@ -139,7 +139,7 @@ AskUserQuestion: if not requesting permission or what the user saw or did, try t
 
 # Project map
 
-btrview shows a btrfs filesystem as a map in the terminal, and keeps its scans. SPEC.md is the design and says why things are as they are; README.md is the user's documentation; ai-notes/ has measurements and what was learned. Change SPEC.md together with what it describes.
+btratlas shows a btrfs filesystem as a map in the terminal, and keeps its scans. SPEC.md is the design and says why things are as they are; README.md is the user's documentation; ai-notes/ has measurements and what was learned. Change SPEC.md together with what it describes.
 
 - `src/scan.rs`: the scanner. `src/disk.rs` finds and reads devices, `src/format.rs` decodes btrfs's on-disk format, `src/model.rs` is what a scan knows, `src/store.rs` its file, and `src/parallel.rs` spreads work over threads.
 - `src/view.rs`: the viewer and its loop. `src/coloring.rs` puts sectors in classes and has the help on each coloring, `src/map.rs` lays the space out and draws it, `src/panel.rs` writes the panel and the pages, `src/lookup.rs` finds the files that use an extent, `src/row.rs` is a line of text, `src/sixel.rs` encodes images, and `src/terminal.rs` talks to the terminal.
@@ -149,7 +149,7 @@ btrview shows a btrfs filesystem as a map in the terminal, and keeps its scans. 
 
 A scan never has names of files, and pictures in the repository are never of a real filesystem (the user decided both).
 
-btrview only reads devices, so it is safe to run on any machine, but needs root there. The user's test machine is `root@aclank`, where an hourly timer runs `/var/lib/btrview/btrview scan /`.
+btratlas only reads devices, so it is safe to run on any machine, but needs root there. The user's test machine is `root@aclank`, where an hourly timer runs `/var/lib/btratlas/btratlas scan /`.
 
 The code isn't formatted by rustfmt; don't run `cargo fmt`.
 

@@ -5,6 +5,6 @@
 
 Pictures in the repository are never of a real filesystem: even without names, they say much about the machine.
 
-The viewer without sixels: `script -qec 'stty cols 80 rows 40; btrview FILE.scan' /dev/null`, or xterm without `-ti vt340`.
+The viewer without sixels: `script -qec 'stty cols 80 rows 40; btratlas FILE.scan' /dev/null`, or xterm without `-ti vt340`.
 
-`cargo build --release` takes about a minute because of `lto`. While working on something, this takes a few seconds: `CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_PROFILE_RELEASE_INCREMENTAL=true CARGO_TARGET_DIR=/tmp/btrview-quick cargo build --release`.
+`cargo build --release` takes about a minute because of `lto`. While working on something, this takes a few seconds: `CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_PROFILE_RELEASE_INCREMENTAL=true CARGO_TARGET_DIR=/tmp/btratlas-quick cargo build --release`.

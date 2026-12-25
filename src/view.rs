@@ -204,7 +204,7 @@ pub struct View {
     frame: Frame,
     /// The scans that were read last.
     loaded: Vec<(PathBuf, Rc<Scan>)>,
-    /// Files in `directory` that can't be shown: they are damaged, or of another version of btrview or another filesystem.
+    /// Files in `directory` that can't be shown: they are damaged, or of another version of btratlas or another filesystem.
     left_out: Vec<PathBuf>,
     coloring: Coloring,
     space: Space,
@@ -276,7 +276,7 @@ fn halves(pixels: &[Color], columns: usize) -> Vec<String> {
 
 impl View {
     /// Fails if one of the source's files can't be read, or if they are of different filesystems. Of the filesystem's own
-    /// scans, only one has to be readable: others can be of another version of btrview, or be deleted just now.
+    /// scans, only one has to be readable: others can be of another version of btratlas, or be deleted just now.
     pub fn new(source: Source) -> Result<View, String> {
         let (entries, errors): (Vec<_>, Vec<_>) = source.files.iter().map(|path| Entry::read(path)).partition(Result::is_ok);
         let mut entries: Vec<Entry> = entries.into_iter().flatten().collect();
@@ -1038,7 +1038,7 @@ mod tests {
 
     #[test]
     fn whatever_the_user_does_there_is_a_picture() {
-        let directory = std::env::temp_dir().join(format!("btrview-test-view.{}", std::process::id()));
+        let directory = std::env::temp_dir().join(format!("btratlas-test-view.{}", std::process::id()));
         std::fs::create_dir_all(&directory).expect("the directory can be made");
         let mut scan = store::tests::example();
         let mut files = Vec::new();
@@ -1094,7 +1094,7 @@ mod tests {
 
     #[test]
     fn the_map_keeps_its_place_when_its_size_changes() {
-        let directory = std::env::temp_dir().join(format!("btrview-test-place.{}", std::process::id()));
+        let directory = std::env::temp_dir().join(format!("btratlas-test-place.{}", std::process::id()));
         std::fs::create_dir_all(&directory).expect("the directory can be made");
         let path = directory.join("1.scan");
         store::write(&store::tests::example(), &path).expect("the scan can be written");
@@ -1128,7 +1128,7 @@ mod tests {
 
     #[test]
     fn scans_can_come_and_go() {
-        let directory = std::env::temp_dir().join(format!("btrview-test-refresh.{}", std::process::id()));
+        let directory = std::env::temp_dir().join(format!("btratlas-test-refresh.{}", std::process::id()));
         std::fs::create_dir_all(&directory).expect("the directory can be made");
         let path = |time: u64| directory.join(format!("{time}.scan"));
         let write = |time: u64, fsid: u8| {
@@ -1181,7 +1181,7 @@ mod tests {
 
     #[test]
     fn the_arrow_keys_go_from_square_to_square_and_back() {
-        let directory = std::env::temp_dir().join(format!("btrview-test-arrows.{}", std::process::id()));
+        let directory = std::env::temp_dir().join(format!("btratlas-test-arrows.{}", std::process::id()));
         std::fs::create_dir_all(&directory).expect("the directory can be made");
         let path = directory.join("1.scan");
         store::write(&store::tests::example(), &path).expect("the scan can be written");
@@ -1216,12 +1216,12 @@ mod tests {
         std::fs::remove_dir_all(&directory).expect("the directory can be deleted");
     }
 
-    /// Not a test: prints how long each step takes for the scan file $BTRVIEW_SCAN. Run it with
-    /// `BTRVIEW_SCAN=FILE cargo test --release -- --ignored --nocapture time_of_each_step`.
+    /// Not a test: prints how long each step takes for the scan file $BTRATLAS_SCAN. Run it with
+    /// `BTRATLAS_SCAN=FILE cargo test --release -- --ignored --nocapture time_of_each_step`.
     #[test]
     #[ignore = "it measures"]
     fn time_of_each_step() {
-        let path = PathBuf::from(std::env::var_os("BTRVIEW_SCAN").expect("BTRVIEW_SCAN is the path of a scan"));
+        let path = PathBuf::from(std::env::var_os("BTRATLAS_SCAN").expect("BTRATLAS_SCAN is the path of a scan"));
         let begun = Instant::now();
         let scan = store::read(&path).expect("the scan can be read");
         println!("read the scan: {:?}", begun.elapsed());

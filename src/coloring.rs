@@ -119,7 +119,7 @@ impl Coloring {
                 "Since Linux 6.3, btrfs tries to keep extents of like size together: up to 128 KiB, up to 8 MiB, and longer ones each go to chunks of their own, as long as there are any. Then what small files leave behind doesn't break up the space for large ones. The limits between the colors include these two.",
             ],
             Coloring::Age => &[
-                "Each extent has the number of the transaction that wrote it, its generation. btrfs ends a transaction after 30 seconds (unless it is mounted with another commit interval), or sooner. The times here are estimates: btrview finds out when a generation was from inodes, which have both the generation and the time at which they were created.",
+                "Each extent has the number of the transaction that wrote it, its generation. btrfs ends a transaction after 30 seconds (unless it is mounted with another commit interval), or sooner. The times here are estimates: btratlas finds out when a generation was from inodes, which have both the generation and the time at which they were created.",
                 "This is the age of the extent and not of the file. Balance and defragmentation write the same data to new extents, and deduplication can make an old file use a new one.",
                 "btrfs doesn't write over data in place, except in files with the attribute \"no copy on write\". A changed block goes somewhere else, so new extents show where btrfs is allocating now.",
             ],
@@ -131,7 +131,7 @@ impl Coloring {
             Coloring::Compression => &[
                 "btrfs compresses data in pieces of up to 128 KiB, and keeps the result only if it is at least one sector (usually 4 KiB) shorter. Each piece is an extent of its own.",
                 "With a mount option such as compress=zstd, btrfs first counts how often each byte value occurs in the first 128 KiB of what it is going to write as one piece, which can have up to 128 MiB. If they are nearly equally common (about 6.4 bits of entropy per byte or more), it writes the whole piece uncompressed, even if the rest would shrink. If btrfs does try, but a part doesn't shrink, it marks the file, and never tries again for that file. compress-force always tries, for each 128 KiB.",
-                "For extents that aren't compressed, btrview reads a piece of up to 16 KiB and compresses it with zstd, level 3. Such a small piece shrinks less than the 128 KiB that btrfs would compress, so the saving is more likely higher than shown. Each scan samples more extents, as far as its time allows.",
+                "For extents that aren't compressed, btratlas reads a piece of up to 16 KiB and compresses it with zstd, level 3. Such a small piece shrinks less than the 128 KiB that btrfs would compress, so the saving is more likely higher than shown. Each scan samples more extents, as far as its time allows.",
             ],
             Coloring::Entropy => &[
                 "Entropy is how many bits of information each byte has, if one only counts how often each byte value occurs. Text has 4 to 5, machine code about 6, and data that is compressed or encrypted almost 8.",
@@ -140,7 +140,7 @@ impl Coloring {
             ],
             Coloring::Sharing => &[
                 "Several files, or several places in one file, can use the same extent: after a copy with a reflink, or after deduplication. The extent tree counts these references.",
-                "Snapshots share more than that: at first, a snapshot has only a root of its own, and shares all blocks below it. The extent tree counts an extent once if its reference is in a leaf that ten snapshots share. btrview counts how many trees lead to the leaf, and so counts it ten times.",
+                "Snapshots share more than that: at first, a snapshot has only a root of its own, and shares all blocks below it. The extent tree counts an extent once if its reference is in a leaf that ten snapshots share. btratlas counts how many trees lead to the leaf, and so counts it ten times.",
                 "An extent takes up its space until the last reference is gone. Extents with very many references make balance slow, because it has to update each of them.",
             ],
             Coloring::Waste => &[
@@ -233,7 +233,7 @@ fn paint_parts(group: &Group, sector_size: u32, mut add: impl FnMut(Part, &mut R
     };
     for extent in &group.extents {
         add_free_before(extent.start, &mut runs, &mut add);
-        // Only a scan file that isn't btrview's has extents where space is free.
+        // Only a scan file that isn't btratlas's has extents where space is free.
         if extent.start >= runs.end() {
             runs.skip_to(extent.start);
             add(Part::Extent(extent), &mut runs);

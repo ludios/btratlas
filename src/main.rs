@@ -24,15 +24,15 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const USAGE: &str = "\
-btrview shows a btrfs filesystem as a map, and what it was like in earlier scans.
+btratlas shows a btrfs filesystem as a map, and what it was like in earlier scans.
 
 Usage:
-  btrview [PATH...]
+  btratlas [PATH...]
       Show the scans of a filesystem; make one first if there are none. ? shows
-      what the keys do. PATH can also be files that btrview scan wrote.
-  btrview scan [--seconds N] [--output FILE] [PATH...]
+      what the keys do. PATH can also be files that btratlas scan wrote.
+  btratlas scan [--seconds N] [--output FILE] [PATH...]
       Scan the filesystem in about N seconds (default: 5), and keep the scan in
-      /var/lib/btrview (or in ~/.local/state/btrview, if you aren't root).
+      /var/lib/btratlas (or in ~/.local/state/btratlas, if you aren't root).
       Then delete the scans there that are no longer needed: all of the last 2
       days are kept, then one a day for 60 days, then one a week.
       --output writes the scan to FILE instead, and deletes nothing.
@@ -87,7 +87,7 @@ fn scans_of(fsid: format::Uuid) -> Result<PathBuf, String> {
     } else {
         Path::new(&std::env::var_os("HOME").ok_or("HOME isn't set, so there is no place for the scans")?).join(".local/state")
     };
-    Ok(base.join("btrview").join(fsid.to_string()))
+    Ok(base.join("btratlas").join(fsid.to_string()))
 }
 
 /// Scan the filesystem that `paths` name (see USAGE) in about `limit`, and write the scan to `output`,
@@ -96,7 +96,7 @@ fn make_scan(paths: &[PathBuf], limit: Duration, output: Option<&Path>) -> Resul
     let devices = disk::find_devices(paths)?;
     let directory = scans_of(disk::superblock(&devices)?.fsid);
     // A scan that can't be read, of an older version perhaps, only means that this one starts anew.
-    let previous = directory.as_ref().ok().and_then(|directory| store::list(directory).pop()).and_then(|(_, path)| store::read(&path).inspect_err(|error| eprintln!("btrview: {error}")).ok());
+    let previous = directory.as_ref().ok().and_then(|directory| store::list(directory).pop()).and_then(|(_, path)| store::read(&path).inspect_err(|error| eprintln!("btratlas: {error}")).ok());
     let scan = scan::scan(&devices, previous.as_ref(), limit, &|line| eprintln!("{line}"))?;
     if let Some(output) = output {
         return store::write(&scan, output);
@@ -115,7 +115,7 @@ fn make_scan(paths: &[PathBuf], limit: Duration, output: Option<&Path>) -> Resul
 /// The file that remembers how large the map's pixels were.
 fn settings_file() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|base| base.is_absolute());
-    Some(base.or_else(|| Some(Path::new(&std::env::var_os("HOME")?).join(".config")))?.join("btrview/pixels"))
+    Some(base.or_else(|| Some(Path::new(&std::env::var_os("HOME")?).join(".config")))?.join("btratlas/pixels"))
 }
 
 /// Show the scans that `paths` name: scan files, or else the filesystem's own (see USAGE).
@@ -162,7 +162,7 @@ fn main() {
         Command::Scan { limit, output, paths } => make_scan(&paths, limit, output.as_deref()),
     });
     if let Err(error) = result {
-        eprintln!("btrview: {error}");
+        eprintln!("btratlas: {error}");
         std::process::exit(1);
     }
 }
