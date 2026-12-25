@@ -21,7 +21,7 @@ btrview's own: a *square* is the smallest thing on the map. A *tile* is a larger
 
 ## What a scan reads
 
-btrview reads the btrees straight from the devices, around the page cache, instead of asking the kernel through ioctls. That works on a mounted filesystem, on one that isn't mounted, and on an image file. Measured on a desktop's busy NVMe SSD with dm-crypt (1.9 TB, 685 GB of data in 8.7 million extents, 33 million files):
+btrview reads the btrees straight from the devices, around the page cache, instead of asking the kernel through ioctls. That works on a mounted filesystem, on one that isn't mounted, and on an image file. What it sees is the last transaction that btrfs finished: up to 30 s old, and without what was only synced to the log trees since. Measured on a desktop's busy NVMe SSD with dm-crypt (1.9 TB, 685 GB of data in 8.7 million extents, 33 million files):
 
 | What | Tells | Size | Time |
 |---|---|---|---|
@@ -29,26 +29,36 @@ btrview reads the btrees straight from the devices, around the page cache, inste
 | Every block of every tree that isn't a leaf | each leaf's place, tree, generation and first key; how many snapshots share it | 0.1 GB | 0.3 s |
 | Block group tree, free space tree | how much of each chunk is used, and exactly which parts are free | 4 MB | 3 ms |
 | Extent tree | every extent: its place, length, generation and references | 1.4 GB | 0.9 s |
-| Checksum tree | data without checksums, sectors that are all zeros, extents with the same contents | 0.8 GB | 0.5 s |
+| Checksum tree | data without checksums, sectors that are all zeros, extents with the same contents (as far as their checksums tell) | 0.8 GB | 0.5 s |
 | Leaves of files' trees that refer to data | how each extent is compressed, and the parts of it that no file uses any more | 9.8 GB | 5 s |
 | 2000 leaves at random | which types of items the metadata consists of | 32 MB | 20 ms |
 | 16 KiB of extents that aren't compressed | entropy, and how much zstd would save | as time allows | 37,000 a second at best |
 
-The first three rows are always read whole. The others are read in this order, each in random order, until its share of the time limit (`--seconds`, 5 by default) is over, so what was read is a fair sample. What wasn't reached is shown as unknown, never as zero.
+The first three rows are always read whole, even if that takes longer than the time limit (`--seconds`, 5 by default). The others are read in this order, each in random order, until its share of the limit is over. So what a first scan read is a fair sample of the tree's leaves. What wasn't reached is shown as unknown, never as zero; that includes places that are neither free nor in an extent that was read.
 
-**Reading a filesystem that changes.** btrfs never overwrites a block that the last superblock leads to; it reuses a freed block only after a later superblock was written. Each pointer in a tree has the generation of the block that it points to. btrview compares it, the block's address, level, UUID and (for CRC-32C) checksum, so it never takes a reused block for the one that was there. If that happens to a block of the first three rows, the scan starts again from the new superblock, up to 5 times. If it happens to a leaf of the others, what the leaf would have told is unknown.
+Older filesystems can lack two of the trees. Without a block group tree, the block groups are in the extent tree, and btrview reads the leaves that have them. Without a free space tree, what is free is what no extent has, so then the extent tree is read whole too.
 
-**Taking over from the last scan.** Data is only ever written to new extents, so an extent with the same address, length and generation as in the last scan has the same contents. The scan takes over how such an extent is compressed and what its sample showed, and spends its time on what is unknown. So later scans know more: on the desktop above, all compression was known after two scans of 5 s. Two things can change under an extent: which parts of it files use, so that is only taken over if the leaf that refers to it hasn't been written since; and data without checksums, which is written in place, so its sample isn't taken over.
+**Reading a filesystem that changes.** btrfs never overwrites a tree block that the last superblock leads to; it reuses a freed one only after a later superblock was written. Each pointer in a tree has the generation of the block that it points to. btrview compares it, the block's address, level, UUID and checksum, so it notices a reused block. (It only computes CRC-32C, the default. With the other three types of checksum, it could take a block for whole that was half overwritten at that moment; items that lie outside of their block are ignored.) If a copy of a block is wrong or can't be read, btrview reads the other copies. If all are wrong, and the block belongs to the first three rows, the scan starts again from the new superblock; the fifth failure is final. If the block is a leaf of the others, what it would have told is unknown. So is what lies below a block of a subvolume that is being deleted, because btrfs frees those blocks bit by bit.
+
+Samples of data can't be checked like that. If an extent is freed during a scan, and its place is written again within the same seconds, its sample is of the wrong data.
+
+**Taking over from the last scan.** Data with checksums is only ever written to new extents, so an extent with the same address, length and generation as in the last scan has the same contents. The scan takes over how such an extent is compressed and what its sample showed, and spends its time on what is unknown. So later scans usually know more: on the desktop above, all compression was known after two scans of 5 s. Some things can change under an extent, and aren't taken over:
+
+- which parts of it files use, unless the number of references is the same and all are in one leaf that wasn't written since (if several leaves refer to an extent, its unused parts stay unknown);
+- the contents of data without checksums, which can be written in place;
+- whether preallocated space was written to.
+
+If a filesystem was copied or rolled back, and both histories were scanned on the same machine, an extent of one can be taken for an extent of the other. btrview doesn't notice that.
 
 **Refused**, with an error that says why: zoned filesystems, and those with the extent tree v2, the RAID stripe tree, the remap tree, or any feature that btrview doesn't know; and those that `btrfstune` is converting.
 
 ## Scan files
 
-A scan is one file, `/var/lib/btrview/FSID/TIME.scan`, readable by root only. It has every extent and every free range, not a summary of them, so an old scan can be zoomed like a new one. The numbers are in columns, each compressed with zstd. The file begins with an outline (devices, chunks with how much of each is used, trees), which can be read alone; the extents of each chunk follow. For the desktop above that is about 20 MB per scan.
+A scan is one file, `/var/lib/btrview/FSID/TIME.scan`, readable by root only. It has every free range and every extent that the scan read, not a summary of them, so an old scan can be zoomed like a new one. The numbers are in columns, each compressed with zstd. The file begins with an outline (devices, chunks with how much of each is used, trees), which can be read alone; the extents of each chunk follow. It also has the version of its format, and is written under another name until it is complete. For the desktop above that is about 20 MB per scan.
 
-Each file stands alone: deleting one never harms another. (Rejected: storing each chunk once under its hash, shared by the scans in which it is the same. In an hour, a third of the desktop's chunks change, so that saves two thirds, but it needs a garbage collector, and copying a scan elsewhere is no longer copying a file.)
+Each file stands alone: deleting one never harms another. (Rejected: storing each chunk once under its hash, shared by the scans in which it is the same. In an hour, a third of the desktop's chunks change, so that would save about two thirds, but it needs a garbage collector, and copying a scan elsewhere is no longer copying a file.)
 
-After a scan, `btrview scan` deletes the scans that it no longer needs: it keeps all of the last 2 days, then the first of each day for 60 days, then the first of each week.
+After a scan, `btrview scan` deletes the scans that it no longer needs: it keeps all of the last 2 days, then the first of each day for 60 days, then the first of each week. `--output` writes the scan to that file only, and deletes nothing.
 
 ## Commands
 
@@ -119,9 +129,9 @@ In the logical space, chunks that only other scans have keep an empty tile, so t
 ## Tests
 
 - Unit tests for the on-disk format, the Hilbert curve, the scan file and the colorings.
-- Tests on images that `mkfs.btrfs --rootdir` makes, without root: with each checksum type, node size and compression.
+- Tests on images that `mkfs.btrfs --rootdir` makes, without root: with each checksum type, node size, sector size and compression, and without the trees that older filesystems lack.
 - `tests/loop`, as root on a machine for testing: makes filesystems on loop devices with every RAID profile, snapshots, reflinks, overwrites and deletions, and compares the scan with what `btrfs`, `compsize` and `filefrag` say.
-- In every scan, extents plus free space must fill each chunk exactly, and the extents must add up to the kernel's count of its used bytes.
+- In a scan that read the whole extent tree, extents, free space and superblocks must fill each chunk exactly, and the extents must add up to the used bytes in its block group item.
 
 ## Not planned
 
