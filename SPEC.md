@@ -2,7 +2,7 @@
 
 btrview shows a whole btrfs filesystem as a map in the terminal: which places on the disk hold metadata, data or nothing, and what the data there is like. It keeps its scans, so that `<` and `>` step through what the filesystem was like before.
 
-This is the design. README.md will be the documentation for users.
+This is the design. README.md is the documentation for users.
 
 ## Goals
 
