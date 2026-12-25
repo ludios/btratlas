@@ -371,6 +371,9 @@ fn decode_outline(bytes: &[u8]) -> Damaged<(Scan, Vec<usize>)> {
         return Err("its sectors have an impossible size");
     }
     let devices = all.list(|all| Ok(DeviceItem { id: all.number()?, size: all.number()?, uuid: uuid(all)? }))?;
+    if devices.iter().any(|device| device.size > 1 << 56) {
+        return Err("a device has an impossible size");
+    }
     let owners = all.list(Reader::number)?;
     let trees = all.list(|all| Ok(Tree { id: all.number()?, level: all.small()?, generation: all.number()?, nodes: all.number()?, leaves: all.number()?, followed: all.number()? }))?;
     let anatomy = all.list(|all| {

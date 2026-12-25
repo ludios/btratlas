@@ -123,8 +123,11 @@ fn view(paths: &[PathBuf]) -> Result<(), String> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return Err("the map needs a terminal".to_string());
     }
-    let source = if paths.iter().all(|path| store::is_scan(path)) {
+    let (scans, others): (Vec<&PathBuf>, Vec<&PathBuf>) = paths.iter().partition(|path| store::is_scan(path));
+    let source = if others.is_empty() {
         view::Source { files: paths.to_vec(), directory: None, devices: None }
+    } else if let Some(scan) = scans.first() {
+        return Err(format!("{} is a scan, but {} isn't one that can be read", scan.display(), others[0].display()));
     } else {
         let devices = disk::find_devices(paths)?;
         let directory = scans_of(disk::superblock(&devices)?.fsid)?;

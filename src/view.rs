@@ -204,6 +204,8 @@ pub struct View {
     frame: Frame,
     /// The scans that were read last.
     loaded: Vec<(PathBuf, Rc<Scan>)>,
+    /// Scans whose outlines can be read, but not their extents.
+    damaged: Vec<PathBuf>,
     coloring: Coloring,
     space: Space,
     /// The N of `btrfs balance start -dusage=N`.
@@ -293,6 +295,7 @@ impl View {
             directory: source.directory,
             devices: source.devices,
             loaded: Vec::new(),
+            damaged: Vec::new(),
             coloring: Coloring::Kind,
             space: Space::Devices,
             usage: 50,
@@ -318,7 +321,8 @@ impl View {
         let paths: Vec<PathBuf> = store::list(directory).into_iter().map(|(_, path)| path).collect();
         let shown = &self.entries[self.current];
         // One that can't be read is left out.
-        let new = paths.iter().filter(|path| !self.entries.iter().any(|entry| entry.path == **path)).filter_map(|path| Entry::read(path).ok());
+        let is_new = |path: &&PathBuf| !self.damaged.contains(path) && !self.entries.iter().any(|entry| entry.path == **path);
+        let new = paths.iter().filter(is_new).filter_map(|path| Entry::read(path).ok());
         let new: Vec<Entry> = new.filter(|entry| entry.outline.fsid == shown.outline.fsid).collect();
         let kept = self.entries.iter().filter(|entry| paths.contains(&entry.path)).count();
         if new.is_empty() && (kept == 0 || kept == self.entries.len()) {
@@ -384,7 +388,7 @@ impl View {
             if self.entries.len() == 1 {
                 return Err(error);
             }
-            self.entries.remove(index);
+            self.damaged.push(self.entries.remove(index).path);
             self.current = self.current.saturating_sub(1);
         }
         let scan = self.load(self.current)?;
@@ -1143,6 +1147,8 @@ mod tests {
         std::fs::write(path(4), &whole[..whole.len() - 1]).expect("the file can be written");
         view.current = 1;
         view.draw((100, 30), Abilities::default(), 9).expect("the others can be read");
+        assert_eq!((times(&view), view.current), (vec![3, 6], 0));
+        view.refresh();
         assert_eq!((times(&view), view.current), (vec![3, 6], 0));
 
         // Without any file that can be read, the last scans stay.
