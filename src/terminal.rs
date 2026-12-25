@@ -115,14 +115,17 @@ impl Decoder {
             (Escape::Begun, b'[') => self.escape = Escape::Csi(Vec::new()),
             (Escape::Begun, b'O') => self.escape = Escape::Ss3,
             (Escape::Csi(mut text), byte) => {
+                text.push(byte);
+                let is_last = (0x40..=0x7e).contains(&byte);
                 // No sequence that we know is longer.
-                if text.len() < 64 {
-                    text.push(byte);
-                }
-                if (0x40..=0x7e).contains(&byte) {
+                let is_known = text.len() <= 256;
+                if is_last && is_known {
                     return self.sequence(&String::from_utf8_lossy(&text));
                 }
-                self.escape = Escape::Csi(text);
+                if !is_last {
+                    text.truncate(256);
+                    self.escape = Escape::Csi(text);
+                }
             }
             // Arrow keys and Home.
             (Escape::Ss3, byte) if byte.is_ascii_uppercase() => return self.sequence(&char::from(byte).to_string()),

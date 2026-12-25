@@ -72,7 +72,7 @@ fn percent(part: f64, whole: f64) -> String {
 /// How long `seconds` are, in the largest unit of which there are two or more: 3 days.
 pub fn span(seconds: u64) -> String {
     let units = [(365 * 86400, "years"), (30 * 86400, "months"), (7 * 86400, "weeks"), (86400, "days"), (3600, "hours"), (60, "minutes"), (1, "seconds")];
-    let (size, unit) = units.into_iter().find(|&(size, _)| seconds >= 2 * size).unwrap_or((1, "seconds"));
+    let (size, unit) = units.into_iter().find(|&(size, _)| seconds >= 2 * size).unwrap_or((1, if seconds == 1 { "second" } else { "seconds" }));
     format!("{} {unit}", seconds / size)
 }
 

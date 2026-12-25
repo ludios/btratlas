@@ -727,12 +727,12 @@ impl View {
                 self.zoom(&layout, camera, size, pixel, is_closer);
             }
             Action::Whole => self.camera = None,
-            Action::Usage(step) => self.usage = self.usage.saturating_add_signed(step).clamp(0, 100),
+            Action::Usage(step) if self.coloring == Coloring::Fullness => self.usage = self.usage.saturating_add_signed(step).clamp(0, 100),
             Action::Move(right, down) if self.page == Page::Map => self.step(&scan, &layout, camera, size, right, down),
             Action::Move(_, down) => self.page_offset = self.page_offset.saturating_add_signed(down as isize),
             Action::Scroll(lines) if self.page == Page::Map => self.panel_offset = self.panel_offset.saturating_add_signed(lines),
             Action::Scroll(lines) => self.page_offset = self.page_offset.saturating_add_signed(lines),
-            Action::Space | Action::Pixels | Action::Zoom(_) | Action::Redraw => {}
+            Action::Space | Action::Pixels | Action::Zoom(_) | Action::Usage(_) | Action::Redraw => {}
         }
         Ok(true)
     }
