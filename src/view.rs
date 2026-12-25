@@ -738,15 +738,15 @@ impl View {
                 let pixel = square.map_or((size.0 / 2, size.1 / 2), |(x, y)| ((((x.start + x.end) / 2).clamp(0, i64::from(size.0) - 1)) as u32, (((y.start + y.end) / 2).clamp(0, i64::from(size.1) - 1)) as u32));
                 self.zoom(&layout, camera, size, pixel, is_closer);
             }
-            Action::Whole => self.camera = None,
-            Action::Usage(step) if self.coloring == Coloring::Fullness => self.usage = self.usage.saturating_add_signed(step).clamp(0, 100),
+            Action::Whole if self.page == Page::Map => self.camera = None,
+            Action::Usage(step) if self.page == Page::Map && self.coloring == Coloring::Fullness => self.usage = self.usage.saturating_add_signed(step).clamp(0, 100),
             Action::Move(right, down) if self.page == Page::Map => self.step(&scan, &layout, camera, size, right, down),
             Action::Move(_, down) => self.page_offset = self.page_offset.saturating_add_signed(down as isize),
             Action::Scroll(lines) if self.page == Page::Map => self.panel_offset = self.panel_offset.saturating_add_signed(lines),
             Action::Scroll(lines) => self.page_offset = self.page_offset.saturating_add_signed(lines),
             // The files can have other names by now.
             Action::Redraw => self.files = None,
-            Action::Space | Action::Pixels | Action::Zoom(_) | Action::Usage(_) => {}
+            Action::Space | Action::Pixels | Action::Zoom(_) | Action::Whole | Action::Usage(_) => {}
         }
         Ok(true)
     }
