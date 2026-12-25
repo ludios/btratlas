@@ -79,6 +79,13 @@ pub struct Abilities {
     pub precise_mouse: bool,
 }
 
+impl Abilities {
+    /// Whether the map can have pixels, and isn't limited to characters.
+    pub fn has_pixels(&self) -> bool {
+        self.sixels && self.character.is_some()
+    }
+}
+
 /// Where the bytes that the terminal sends are in an escape sequence.
 #[derive(Default)]
 enum Escape {

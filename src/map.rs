@@ -373,6 +373,11 @@ impl Layout {
         self.settle(Camera { center, ..camera }, size)
     }
 
+    /// How large the map is at the zoom `zoom`: how many pixels wide a square would be if it had one byte.
+    pub fn scale(&self, zoom: u32) -> f64 {
+        f64::from(self.outer_side(zoom)) / (self.tile_size as f64).sqrt()
+    }
+
     /// The addresses of the square at the pixel `pixel` of a picture of `size`: the first, and how many
     /// bytes there are. None if there are no addresses.
     pub fn addresses_at(&self, camera: Camera, size: Size, pixel: (u32, u32)) -> Option<(Address, u64)> {

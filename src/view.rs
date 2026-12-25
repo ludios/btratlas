@@ -88,6 +88,11 @@ struct Area {
 }
 
 impl Area {
+    /// How many of the terminal's pixels wide a pixel of the map is, or about how many if that isn't known.
+    fn side(&self) -> f64 {
+        if let Scale::Squares { side, .. } = self.scale { side as f64 } else { 8.0 }
+    }
+
     /// How many pixels the map has.
     fn size(&self) -> Size {
         match self.scale {
@@ -177,6 +182,13 @@ enum Picture {
     Image(Rc<String>),
 }
 
+/// What is in the middle of the map while it is zoomed in.
+struct Middle {
+    address: Address,
+    /// How many of the terminal's pixels wide a square with one byte would be.
+    scale: f64,
+}
+
 pub struct View {
     entries: Vec<Entry>,
     directory: Option<PathBuf>,
@@ -192,6 +204,8 @@ pub struct View {
     usage: u32,
     /// None shows the whole map, also after the terminal changed its size.
     camera: Option<Camera>,
+    /// Where the map was last drawn, which `camera` is for.
+    area: Option<Area>,
     selected: Option<Address>,
     page: Page,
     /// How many lines the page and the panel are scrolled by.
@@ -254,9 +268,14 @@ fn halves(pixels: &[Color], columns: usize) -> Vec<String> {
 }
 
 impl View {
-    /// Fails if one of the source's files can't be read, or if they are of different filesystems.
+    /// Fails if one of the source's files can't be read, or if they are of different filesystems. Of the filesystem's own
+    /// scans, only one has to be readable: others can be of another version of btrview, or be deleted just now.
     pub fn new(source: Source) -> Result<View, String> {
-        let mut entries = source.files.iter().map(|path| Entry::read(path)).collect::<Result<Vec<_>, _>>()?;
+        let (entries, errors): (Vec<_>, Vec<_>) = source.files.iter().map(|path| Entry::read(path)).partition(Result::is_ok);
+        let mut entries: Vec<Entry> = entries.into_iter().flatten().collect();
+        if let Some(Err(error)) = errors.into_iter().next().filter(|_| source.directory.is_none() || entries.is_empty()) {
+            return Err(error);
+        }
         entries.sort_by_key(|entry| entry.outline.time);
         let first = entries.first().ok_or("there are no scans")?;
         if let Some(other) = entries.iter().find(|entry| entry.outline.fsid != first.outline.fsid) {
@@ -273,6 +292,7 @@ impl View {
             space: Space::Devices,
             usage: 50,
             camera: None,
+            area: None,
             selected: None,
             page: Page::Map,
             page_offset: 0,
@@ -285,32 +305,55 @@ impl View {
         })
     }
 
-    /// Add scans that were made since, and drop those that were deleted. Returns whether there were any.
-    fn refresh(&mut self) -> bool {
+    /// Add scans that were made since, and drop those that were deleted, but not all of them.
+    fn refresh(&mut self) {
         let Some(directory) = &self.directory else {
-            return false;
+            return;
         };
         let paths: Vec<PathBuf> = store::list(directory).into_iter().map(|(_, path)| path).collect();
-        if paths.is_empty() || paths.iter().eq(self.entries.iter().map(|entry| &entry.path)) {
-            return false;
+        let shown = &self.entries[self.current];
+        // One that can't be read is left out.
+        let new = paths.iter().filter(|path| !self.entries.iter().any(|entry| entry.path == **path)).filter_map(|path| Entry::read(path).ok());
+        let new: Vec<Entry> = new.filter(|entry| entry.outline.fsid == shown.outline.fsid).collect();
+        let kept = self.entries.iter().filter(|entry| paths.contains(&entry.path)).count();
+        if new.is_empty() && (kept == 0 || kept == self.entries.len()) {
+            return;
         }
-        let shown = self.entries[self.current].path.clone();
+
+        let shown = shown.path.clone();
         let was_last = self.current == self.entries.len() - 1;
+        let middle = self.middle();
         self.entries.retain(|entry| paths.contains(&entry.path));
-        for path in &paths {
-            // One that can't be read is left out.
-            if !self.entries.iter().any(|entry| entry.path == *path) && let Ok(entry) = Entry::read(path) {
-                self.entries.push(entry);
-            }
-        }
+        self.entries.extend(new);
         self.entries.sort_by_key(|entry| entry.outline.time);
-        if self.entries.is_empty() {
-            return false;
-        }
         let last = self.entries.len() - 1;
         self.current = if was_last { last } else { self.entries.iter().position(|entry| entry.path == shown).unwrap_or(last) };
         self.frame = Frame::new(self.entries.iter().map(|entry| &entry.outline));
-        true
+        // It can be of other tiles.
+        self.picture = None;
+        self.keep(middle);
+    }
+
+    /// What is in the middle of the map as it was last drawn, unless that showed the whole map.
+    fn middle(&self) -> Option<Middle> {
+        let area = self.area.filter(|_| self.camera.is_some())?;
+        let size = area.size();
+        let (layout, camera) = self.layout(&self.entries[self.current].outline, size);
+        let (address, _) = layout.nearest(camera, size, (size.0 / 2, size.1 / 2))?;
+        Some(Middle { address, scale: layout.scale(camera.zoom) * area.side() })
+    }
+
+    /// Show what `middle` says in the middle of the map again, and about as large, after the tiles or `self.area`
+    /// changed. Without it, show the whole map.
+    fn keep(&mut self, middle: Option<Middle>) {
+        self.camera = None;
+        let (Some(Middle { address, scale }), Some(area)) = (middle, self.area) else {
+            return;
+        };
+        let (layout, _) = self.layout(&self.entries[self.current].outline, area.size());
+        let difference = |zoom: u32| (layout.scale(zoom) * area.side() / scale).ln().abs();
+        let zoom = (0..=layout.closest()).min_by(|&one, &other| difference(one).total_cmp(&difference(other))).expect("there is one");
+        self.camera = layout.find(address).filter(|_| zoom > 0).map(|center| layout.settle(Camera { zoom, center }, area.size()));
     }
 
     /// The scan with the number `index`, with its extents.
@@ -329,8 +372,16 @@ impl View {
         Ok(self.loaded.last().expect("just added").1.clone())
     }
 
-    /// The shown scan, painted.
+    /// The shown scan, painted. If a scan that this needs can't be read, because it is damaged or was deleted, it is
+    /// dropped, and the one before it takes its place. Fails if there is no other.
     fn paint(&mut self) -> Result<(Rc<Scan>, Rc<Painting>), String> {
+        while let Some((index, error)) = [Some(self.current), self.previous()].into_iter().flatten().find_map(|index| Some((index, self.load(index).err()?))) {
+            if self.entries.len() == 1 {
+                return Err(error);
+            }
+            self.entries.remove(index);
+            self.current = self.current.saturating_sub(1);
+        }
         let scan = self.load(self.current)?;
         let previous = self.previous();
         let key = PaintingKey {
@@ -360,18 +411,21 @@ impl View {
         let lines = height.saturating_sub(2).max(1);
         let is_wide = width >= WIDE;
         let scale = match (self.side, abilities.character) {
-            (Some(side), Some(character)) if abilities.sixels => Scale::Squares { side, character, colors: abilities.colors.unwrap_or(256).min(256) },
+            (Some(side), Some(character)) if abilities.has_pixels() => Scale::Squares { side, character, colors: abilities.colors.unwrap_or(256).min(256) },
             _ => Scale::Halves,
         };
         let column = if is_wide { PANEL + 2 } else { 0 };
-        Area {
+        let area = Area {
             line: 1,
             column,
             columns: width - column,
             lines: if is_wide { lines } else { lines.div_ceil(2) },
             scale,
             limit: abilities.limit.unwrap_or((usize::MAX, usize::MAX)),
-        }
+        };
+        // Large squares don't fit in a small terminal.
+        let (columns, rows) = area.size();
+        if columns > 0 && rows > 0 { area } else { Area { scale: Scale::Halves, ..area } }
     }
 
     fn layout(&self, scan: &Scan, size: Size) -> (Layout, Camera) {
@@ -472,7 +526,7 @@ impl View {
             (&[("v", Action::Space, is_map)], if self.space == Space::Devices { "Logical" } else { "Devices" }),
             (&[("+", Action::Zoom(true), is_map && camera.zoom < closest), ("-", Action::Zoom(false), is_map && camera.zoom > 0)], "Zoom"),
             (&[("Home", Action::Whole, is_map && camera.zoom > 0)], "Whole"),
-            (&[("p", Action::Pixels, is_map && abilities.sixels && abilities.character.is_some())], "Pixels"),
+            (&[("p", Action::Pixels, is_map && abilities.has_pixels())], "Pixels"),
             (&[("[", Action::Usage(-10), is_map && self.coloring == Coloring::Fullness), ("]", Action::Usage(10), is_map && self.coloring == Coloring::Fullness)], "Usage"),
         ];
         for (keys, word) in entries {
@@ -519,10 +573,15 @@ impl View {
     fn draw(&mut self, size: (usize, usize), abilities: Abilities, now: u64) -> Result<Screen, String> {
         let (width, height) = size;
         let mut screen = Screen::default();
-        screen.put(0, 0, &self.scans(width, now));
         let area = self.area(size, abilities);
+        if self.area != Some(area) {
+            let middle = self.middle();
+            self.area = Some(area);
+            self.keep(middle);
+        }
         let (scan, painting) = self.paint()?;
         let (layout, camera) = self.layout(&scan, area.size());
+        screen.put(0, 0, &self.scans(width, now));
         if height > 1 {
             screen.put(height - 1, 0, &self.keys(&layout, camera, abilities, width));
         }
@@ -657,8 +716,6 @@ impl View {
             Action::Pixels if self.page == Page::Map => {
                 let next = self.side.map_or(0, |side| SIDES.iter().position(|&known| known == side).map_or(0, |index| index + 1));
                 self.side = SIDES.get(next).copied();
-                // The same place, at a zoom that shows about as much of it.
-                self.camera = None;
             }
             Action::Zoom(is_closer) if self.page == Page::Map => {
                 let square = self.selected.and_then(|address| layout.find(address)).and_then(|point| layout.pixels_of(camera, size, point));
@@ -798,8 +855,8 @@ struct Drag {
 pub fn show(source: Source, side: Option<usize>) -> Result<Option<usize>, String> {
     let mut view = View::new(source)?;
     view.side = side;
-    // Fails before the terminal changes, if the scan can't be read.
-    view.load(view.current)?;
+    // Fails before the terminal changes, if no scan can be read.
+    view.paint()?;
     let mut terminal = Terminal::take()?;
     let mut shown = Screen::default();
     let mut drag: Option<Drag> = None;
@@ -832,10 +889,6 @@ pub fn show(source: Source, side: Option<usize>) -> Result<Option<usize>, String
                 inputs
             }
         };
-        if refreshed.elapsed().as_secs() >= REFRESH {
-            view.refresh();
-            refreshed = Instant::now();
-        }
         for input in inputs {
             let action = match input {
                 Input::Key(key) => action_of(key),
@@ -847,10 +900,17 @@ pub fn show(source: Source, side: Option<usize>) -> Result<Option<usize>, String
             };
             if let Some(action) = action {
                 is_lost |= action == Action::Redraw;
-                if !view.act(action, area)? {
+                // The key bar has it dimmed.
+                let is_possible = action != Action::Pixels || abilities.has_pixels();
+                if is_possible && !view.act(action, area)? {
                     return Ok(view.side);
                 }
             }
+        }
+        // After the inputs, which are for the scans that are on the screen.
+        if refreshed.elapsed().as_secs() >= REFRESH {
+            view.refresh();
+            refreshed = Instant::now();
         }
     }
 }
@@ -896,6 +956,7 @@ fn mouse(view: &mut View, area: Area, shown: &Screen, drag: &mut Option<Drag>, b
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::Uuid;
 
     /// Whether `screen` keeps to a terminal of `size`.
     fn check(screen: &Screen, size: (usize, usize)) {
@@ -956,11 +1017,14 @@ mod tests {
         let keys: Vec<char> = "1234567890otvvpp++++--[]<>?i\u{c}z".chars().collect();
         let specials = [Special::Up, Special::Down, Special::Left, Special::Right, Special::Home, Special::PageUp, Special::PageDown];
         let buttons = [Button::Press, Button::Drag, Button::Release, Button::Release, Button::WheelUp, Button::WheelUp, Button::WheelDown];
-        for (size, character) in [((200, 60), Some((10, 20))), ((120, 30), None), ((60, 20), Some((7, 13))), ((3, 2), None), ((1, 1), Some((10, 20)))] {
+        let terminals = [((200, 60), Some((10, 20))), ((120, 30), None), ((60, 20), Some((7, 13))), ((3, 2), None), ((1, 1), Some((10, 20))), ((1, 9), Some((5, 9)))];
+        for first in 0..terminals.len() {
             let mut view = View::new(Source { files: files.clone(), directory: None, devices: None }).expect("the scans can be read");
-            let abilities = Abilities { sixels: true, character, limit: Some((1000, 1000)), colors: Some(16), precise_mouse: true };
             let mut drag = None;
-            for step in 0..400 {
+            for step in 0..240 {
+                // Each is there for a while, and then another.
+                let (size, character) = terminals[if step < 120 { first } else { (first + step / 5) % terminals.len() }];
+                let abilities = Abilities { sixels: true, character, limit: Some((1000, 1000)), colors: Some(16), precise_mouse: true };
                 let screen = view.draw(size, abilities, scan.time + 100).expect("the scans can be read");
                 check(&screen, size);
                 let area = view.area(size, abilities);
@@ -979,6 +1043,87 @@ mod tests {
                 }
             }
         }
+        std::fs::remove_dir_all(&directory).expect("the directory can be deleted");
+    }
+
+    #[test]
+    fn the_map_keeps_its_place_when_its_size_changes() {
+        let directory = std::env::temp_dir().join(format!("btrview-test-place.{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("the directory can be made");
+        let path = directory.join("1.scan");
+        store::write(&store::tests::example(), &path).expect("the scan can be written");
+        let mut view = View::new(Source { files: vec![path], directory: None, devices: None }).expect("the scan can be read");
+        let abilities = Abilities { sixels: true, character: Some((10, 20)), ..Abilities::default() };
+        view.draw((200, 60), abilities, 0).expect("the scan can be read");
+        let area = view.area((200, 60), abilities);
+        // So far that a tile is larger than the picture, which could otherwise be at the edge of the map.
+        for _ in 0..8 {
+            let (layout, camera) = view.layout(&view.entries[0].outline, area.size());
+            view.zoom(&layout, camera, area.size(), (500, 400), true);
+        }
+        let before = view.middle().expect("the map is zoomed in");
+        let mut change = |size: (usize, usize), side: Option<usize>| {
+            view.side = side;
+            view.draw(size, abilities, 0).expect("the scan can be read");
+            let area = view.area(size, abilities).size();
+            let (layout, camera) = view.layout(&view.entries[0].outline, area);
+            let (x, y) = layout.find(before.address).and_then(|point| layout.pixels_of(camera, area, point)).expect("the place is in the picture");
+            assert!(x.start.abs_diff(i64::from(area.0) / 2) < 20 && y.start.abs_diff(i64::from(area.1) / 2) < 20, "{x:?} {y:?} of {area:?}");
+            let scale = view.middle().expect("the map is still zoomed in").scale;
+            assert!((0.4..2.5).contains(&(scale / before.scale)), "{scale} {}", before.scale);
+        };
+        change((150, 60), Some(1));
+        change((150, 60), Some(3));
+        change((150, 60), None);
+        change((250, 40), Some(2));
+        change((200, 60), Some(1));
+        std::fs::remove_dir_all(&directory).expect("the directory can be deleted");
+    }
+
+    #[test]
+    fn scans_can_come_and_go() {
+        let directory = std::env::temp_dir().join(format!("btrview-test-refresh.{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("the directory can be made");
+        let path = |time: u64| directory.join(format!("{time}.scan"));
+        let write = |time: u64, fsid: u8| {
+            let scan = Scan { time, fsid: Uuid([fsid; 16]), ..store::tests::example() };
+            store::write(&scan, &path(time)).expect("the scan can be written");
+        };
+        write(1, 7);
+        std::fs::write(path(2), "not a scan").expect("the file can be written");
+        write(3, 7);
+        let files = [1, 2, 3].map(path).to_vec();
+        assert!(View::new(Source { files: files.clone(), directory: None, devices: None }).is_err());
+        let mut view = View::new(Source { files, directory: Some(directory.clone()), devices: None }).expect("two scans can be read");
+        let times = |view: &View| view.entries.iter().map(|entry| entry.outline.time).collect::<Vec<_>>();
+        assert_eq!((times(&view), view.current), (vec![1, 3], 1));
+
+        // One of another filesystem is left out, and the newest scan goes on being shown.
+        write(4, 7);
+        write(5, 8);
+        view.refresh();
+        assert_eq!((times(&view), view.current), (vec![1, 3, 4], 2));
+        // An older one stays shown.
+        view.current = 1;
+        std::fs::remove_file(path(1)).expect("the file can be deleted");
+        write(6, 7);
+        view.refresh();
+        assert_eq!((times(&view), view.current), (vec![3, 4, 6], 0));
+
+        // One whose extents can't be read is dropped when it is needed.
+        let whole = std::fs::read(path(4)).expect("the file can be read");
+        std::fs::write(path(4), &whole[..whole.len() - 1]).expect("the file can be written");
+        view.current = 1;
+        view.draw((100, 30), Abilities::default(), 9).expect("the others can be read");
+        assert_eq!((times(&view), view.current), (vec![3, 6], 0));
+
+        // Without any file that can be read, the last scans stay.
+        for time in [3, 4, 6] {
+            std::fs::remove_file(path(time)).expect("the file can be deleted");
+        }
+        view.refresh();
+        assert_eq!(times(&view), [3, 6]);
+        view.draw((100, 30), Abilities::default(), 9).expect("the shown scan was read before");
         std::fs::remove_dir_all(&directory).expect("the directory can be deleted");
     }
 
