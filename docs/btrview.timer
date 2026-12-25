@@ -1,0 +1,9 @@
+[Unit]
+Description=Scan a btrfs filesystem for btrview every hour
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target

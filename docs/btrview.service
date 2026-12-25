@@ -1,0 +1,10 @@
+[Unit]
+Description=Scan a btrfs filesystem for btrview
+
+[Service]
+Type=oneshot
+# / is the filesystem's mount point. Add one line of these for each other filesystem.
+ExecStart=/usr/local/bin/btrview scan /
+Nice=10
+IOSchedulingClass=idle
+# Needs root, to read the filesystem's devices. The scans are in /var/lib/btrview.
