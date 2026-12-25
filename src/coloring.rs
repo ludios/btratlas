@@ -776,9 +776,16 @@ pub fn paint(coloring: Coloring, subject: Subject) -> Painting {
         totals[usize::from(PARITY)] += parts * group.chunk.parities() as u64;
     }
     let devices: u64 = scan.devices.iter().map(|device| device.size).sum();
-    let overlap = |start: u64, end: u64| kept_ranges().map(|kept| kept.end.min(end).saturating_sub(kept.start.max(start))).sum::<u64>();
-    let kept: u64 = scan.devices.iter().map(|device| overlap(0, device.size)).sum();
-    let kept_in_chunks: u64 = scan.groups.iter().flat_map(|group| group.chunk.stripes.iter().map(|&(_, start)| overlap(start, start + group.chunk.part_length()))).sum();
+    let mut kept = 0;
+    let mut kept_in_chunks = 0;
+    for device in &scan.devices {
+        let stripes = scan.groups.iter().flat_map(|group| group.chunk.stripes.iter().map(move |&(id, start)| (id, start, start + group.chunk.part_length())));
+        let parts: Vec<(u64, u64)> = stripes.filter(|&(id, ..)| id == device.id).map(|(_, start, end)| (start, end)).collect();
+        let first = parts.iter().map(|&(start, _)| start).min().unwrap_or(u64::MAX);
+        let overlap = |start: u64, end: u64| kept_ranges(first).map(|kept| kept.end.min(end).saturating_sub(kept.start.max(start))).sum::<u64>();
+        kept += overlap(0, device.size);
+        kept_in_chunks += parts.iter().map(|&(start, end)| overlap(start, end)).sum::<u64>();
+    }
     totals[usize::from(SUPERBLOCK)] = kept;
     totals[usize::from(NO_CHUNK)] = devices.saturating_sub(in_chunks + kept - kept_in_chunks);
     let mut painting = Painting { classes: classes.0, runs, totals, summary: None };
@@ -841,8 +848,10 @@ mod tests {
     #[test]
     fn every_coloring_paints_every_sector_once() {
         let before = scan(5, vec![extent(0, 10, 3), extent(50, 300, 4), extent(700, 100, 5)]);
-        let after = scan(9, vec![extent(0, 10, 3), extent(40, 20, 8), extent(100, 1, 7), extent(500, 300, 9)]);
-        for coloring in Coloring::ALL {
+        let mut after = scan(9, vec![extent(0, 10, 3), extent(40, 20, 8), extent(100, 1, 7), extent(500, 300, 9)]);
+        // Where the chunk begins on the device, and how much at the device's start isn't used.
+        for ((start, kept), coloring) in [(1 << 20, 1 << 20), (0, 128 << 10)].into_iter().flat_map(|place| Coloring::ALL.map(|coloring| (place, coloring))) {
+            after.groups[0].chunk.stripes[0].1 = start;
             let painting = paint(coloring, Subject { scan: &after, previous: Some(&before), usage: 50 });
             let mut end = 0;
             for &(next, class) in &painting.runs[0] {
@@ -852,7 +861,7 @@ mod tests {
             assert_eq!(end, 1600, "{coloring:?}");
             // The superblock's copy at 64 MiB is outside of the chunk.
             assert_eq!(painting.totals.iter().sum::<u64>(), 100 << 20, "{coloring:?}");
-            assert_eq!(painting.totals[usize::from(SUPERBLOCK)], (1 << 20) + (64 << 10));
+            assert_eq!(painting.totals[usize::from(SUPERBLOCK)], kept + (64 << 10));
         }
     }
 

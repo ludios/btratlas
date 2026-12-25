@@ -536,9 +536,10 @@ impl Layout {
 
     /// Like `classes_at`, for the range `range` of the device with the ID `device`.
     fn classes_on(&self, scan: &Scan, painting: &Painting, device: u64, range: Range<u64>, each: &mut impl FnMut(u8, u64)) {
+        let first = self.parts.get(&device).and_then(|parts| parts.first()).map_or(u64::MAX, |part| part.start);
         let mut start = range.start;
         // A chunk can be there too, but doesn't use the place.
-        for kept in kept_ranges() {
+        for kept in kept_ranges(first) {
             if kept.start < range.end && kept.end > start {
                 self.chunks_on(scan, painting, device, start..kept.start.max(start), each);
                 let end = kept.end.min(range.end);

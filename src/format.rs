@@ -17,13 +17,15 @@ pub const SUPERBLOCK_SIZE: usize = 4096;
 pub const SUPERBLOCKS: [u64; 3] = [64 << 10, 64 << 20, 256 << 30];
 /// How much of a chunk is on one device before it goes on on the next, in the profiles that stripe.
 pub const STRIPE: u64 = 64 << 10;
-/// How much at the start of each device btrfs never allocates.
+/// How much at the start of each device btrfs doesn't allocate.
 const RESERVED: u64 = 1 << 20;
 
-/// The ranges of each device that btrfs keeps for itself: its start, and the copies of the superblock. A
-/// chunk can be where a copy is, but then doesn't use the place.
-pub fn kept_ranges() -> impl Iterator<Item = Range<u64>> {
-    std::iter::once(0..RESERVED).chain(SUPERBLOCKS[1..].iter().map(|&start| start..start + STRIPE))
+/// The ranges of a device that btrfs keeps for itself: its start, and the copies of the superblock. A chunk can be where a
+/// superblock is, but then doesn't use the place. `first` is where the first chunk on the device begins: old versions of
+/// mkfs.btrfs made one at the very start, and that uses what is after the first superblock.
+pub fn kept_ranges(first: u64) -> impl Iterator<Item = Range<u64>> {
+    let start = 0..RESERVED.min(first).max(SUPERBLOCKS[0] + STRIPE);
+    std::iter::once(start).chain(SUPERBLOCKS[1..].iter().map(|&start| start..start + STRIPE))
 }
 
 /// The IDs of the btrees that btrview names. A subvolume's tree has FS_TREE, or an ID from
@@ -405,13 +407,9 @@ impl Chunk {
     /// The logical ranges, counted from the chunk's start, that it can't use because of `kept_ranges`, in order and
     /// apart from each other.
     pub fn kept(&self) -> Vec<Range<u64>> {
-        // Old versions of mkfs.btrfs made a chunk at the very start of a device, and there only the first superblock and what
-        // is before it aren't used.
-        let start_of_device = 0..SUPERBLOCKS[0] + STRIPE;
-        let ranges: Vec<Range<u64>> = std::iter::once(start_of_device).chain(kept_ranges().skip(1)).collect();
         let mut found: Vec<Range<u64>> = Vec::new();
         for (part, &(_, start)) in self.stripes.iter().enumerate() {
-            for kept in &ranges {
+            for kept in kept_ranges(start) {
                 let end = kept.end.min(start + self.part_length());
                 let mut address = kept.start.max(start);
                 while address < end {
