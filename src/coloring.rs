@@ -451,18 +451,17 @@ pub fn paint(coloring: Coloring, subject: Subject) -> Painting {
     painting
 }
 
-/// Give the class SUPERBLOCK to the sectors in the ranges `kept` (each its first sector and its end) that the scan
-/// knows nothing of according to `runs`, because nothing is there.
+/// Give the class SUPERBLOCK to the sectors of `runs` in the ranges `kept` (each its first sector and its end), which are
+/// in order and apart from each other.
 fn paint_kept(runs: Vec<(u32, u8)>, kept: &[(u32, u32)]) -> Vec<(u32, u8)> {
     if kept.is_empty() {
         return runs;
     }
     let mut result = Runs::default();
     for (end, class) in runs {
-        for &(kept_start, kept_end) in kept.iter().filter(|_| class == NOT_READ) {
-            result.add(kept_start.min(end).saturating_sub(result.end()), class);
-            // The kept ranges of two mirrors can overlap.
-            result.add(if kept_start <= result.end() { kept_end.min(end).saturating_sub(result.end()) } else { 0 }, SUPERBLOCK);
+        for &(kept_start, kept_end) in kept.iter().filter(|kept| kept.0 < end) {
+            result.add(kept_start.saturating_sub(result.end()), class);
+            result.add(kept_end.min(end).saturating_sub(result.end()), SUPERBLOCK);
         }
         result.add(end - result.end(), class);
     }

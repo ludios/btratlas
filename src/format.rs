@@ -402,24 +402,37 @@ impl Chunk {
         self.stripes[first..first + self.mirrors()].iter().map(|(device, start)| (*device, start + row * STRIPE + offset % STRIPE)).collect()
     }
 
-    /// The logical ranges, counted from the chunk's start, that it can't use because of `kept_ranges`, by their
-    /// addresses.
+    /// The logical ranges, counted from the chunk's start, that it can't use because of `kept_ranges`, in order and
+    /// apart from each other.
     pub fn kept(&self) -> Vec<Range<u64>> {
-        let mut found = Vec::new();
+        let mut found: Vec<Range<u64>> = Vec::new();
         for (part, &(_, start)) in self.stripes.iter().enumerate() {
             for kept in kept_ranges() {
                 let end = kept.end.min(start + self.part_length());
                 let mut address = kept.start.max(start);
                 while address < end {
                     let next = end.min(start + (address - start + 1).next_multiple_of(STRIPE));
-                    found.extend(self.logical(part, address - start).map(|logical| logical..logical + next - address));
+                    if self.parities() > 0 {
+                        // The whole row of stripes, whichever of them is there, as btrfs_rmap_block() has it.
+                        let row = (address - start) / STRIPE * self.width() * STRIPE;
+                        found.push(row..row + self.width() * STRIPE);
+                    } else {
+                        found.extend(self.logical(part, address - start).map(|logical| logical..logical + next - address));
+                    }
                     address = next;
                 }
             }
         }
         found.sort_unstable_by_key(|range| range.start);
-        found.dedup();
-        found
+        // Those of two mirrors can overlap.
+        let mut merged: Vec<Range<u64>> = Vec::new();
+        for range in found {
+            match merged.last_mut() {
+                Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+                _ => merged.push(range),
+            }
+        }
+        merged
     }
 
     /// The reverse of `places`: which logical byte, counted from the chunk's start, is `offset`

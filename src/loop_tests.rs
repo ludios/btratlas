@@ -70,9 +70,15 @@ impl Mounted {
         let scan = scan::scan(&devices, previous, Duration::from_secs(20), &|line| println!("{line}")).expect("the scan works");
         assert_eq!(scan::count_wrong(&scan.groups, scan.sector_size), 0);
         for (name, flag) in [("data", 1), ("system", 2), ("metadata", 4)] {
-            let used: u64 = scan.groups.iter().filter(|group| group.chunk.flags.has(flag)).map(|group| group.used).sum();
-            let kernel = std::fs::read_to_string(format!("/sys/fs/btrfs/{}/allocation/{name}/bytes_used", scan.fsid)).expect("the kernel tells");
-            assert_eq!(kernel.trim().parse(), Ok(used), "{name}");
+            let groups: Vec<_> = scan.groups.iter().filter(|group| group.chunk.flags.has(flag)).collect();
+            let kernel = |file: &str| -> u64 {
+                let text = std::fs::read_to_string(format!("/sys/fs/btrfs/{}/allocation/{name}/{file}", scan.fsid)).expect("the kernel tells");
+                text.trim().parse().expect("it is a number")
+            };
+            assert_eq!(kernel("bytes_used"), groups.iter().map(|group| group.used).sum::<u64>(), "{name}");
+            // As no chunk is read-only, this is what the kernel doesn't use because of the superblocks.
+            let kept = groups.iter().flat_map(|group| group.chunk.kept()).map(|range| range.end - range.start);
+            assert_eq!(kernel("bytes_readonly"), kept.sum::<u64>(), "{name}");
         }
         scan
     }

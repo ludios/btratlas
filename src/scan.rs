@@ -249,13 +249,11 @@ fn read_free(places: &Places) -> Result<Vec<Vec<(u32, u32)>>, String> {
     Ok(free)
 }
 
-/// The free ranges of the block group with the chunk `chunk`, as `Group::free` has them: what is neither in `extents`, all
-/// of its extents, nor kept for superblocks. `sector` is how many bytes a sector has.
-fn gaps(extents: &[Draft], chunk: &Chunk, sector: u64) -> Vec<(u32, u32)> {
-    let kept = chunk.kept().into_iter().map(|range| ((range.start / sector) as u32, (range.end / sector) as u32));
-    let mut taken: Vec<(u32, u32)> = extents.iter().map(|draft| (draft.extent.start, draft.extent.start + draft.extent.length)).chain(kept).collect();
+/// The gaps between `extents`, which are all extents of a block group with `sectors` sectors: the first sector of each,
+/// and how many it has.
+fn gaps(extents: &[Draft], sectors: u32) -> Vec<(u32, u32)> {
+    let mut taken: Vec<(u32, u32)> = extents.iter().map(|draft| (draft.extent.start, draft.extent.start + draft.extent.length)).collect();
     taken.sort_unstable();
-    let sectors = (chunk.length / sector) as u32;
     taken.push((sectors, sectors));
     let mut free = Vec::new();
     let mut end = 0;
@@ -266,6 +264,26 @@ fn gaps(extents: &[Draft], chunk: &Chunk, sector: u64) -> Vec<(u32, u32)> {
         end = end.max(after);
     }
     free
+}
+
+/// What `free`, the ranges of the chunk `chunk` that no extent has, leaves if btrfs can't use some of it because of the
+/// superblocks. The free space tree doesn't know of those. `sector` is how many bytes a sector has.
+fn without_kept(free: Vec<(u32, u32)>, chunk: &Chunk, sector: u64) -> Vec<(u32, u32)> {
+    let kept: Vec<(u32, u32)> = chunk.kept().iter().map(|range| ((range.start / sector) as u32, (range.end / sector) as u32)).collect();
+    let parts = free.into_iter().flat_map(|(start, length)| {
+        let end = start + length;
+        let mut parts = Vec::new();
+        let mut start = start;
+        for &(kept_start, kept_end) in &kept {
+            if kept_start < end && kept_end > start {
+                parts.push((start, kept_start.saturating_sub(start)));
+                start = kept_end.min(end);
+            }
+        }
+        parts.push((start, end - start));
+        parts
+    });
+    parts.filter(|&(_, length)| length > 0).collect()
 }
 
 /// Read the leaves of the extent tree, until `deadline`. Returns the extents of each block group, in
@@ -712,10 +730,9 @@ pub fn count_wrong(groups: &[Group], sector_size: u32) -> usize {
     let is_wrong = |group: &&Group| {
         let used: u64 = group.extents.iter().map(|extent| u64::from(extent.length)).sum();
         let free: u64 = group.free.iter().map(|&(_, length)| u64::from(length)).sum();
-        // What is kept for superblocks is neither. The ranges of two mirrors can overlap.
+        // What is kept for superblocks is neither.
         let kept: u64 = group.chunk.kept().iter().map(|range| range.end - range.start).sum();
-        let filled = (used + free) * u64::from(sector_size);
-        used * u64::from(sector_size) != group.used || filled > group.chunk.length || group.chunk.length - filled > kept
+        used * u64::from(sector_size) != group.used || (used + free) * u64::from(sector_size) + kept != group.chunk.length
     };
     groups.iter().filter(is_wrong).count()
 }
@@ -781,7 +798,7 @@ fn attempt(paths: &[PathBuf], previous: Option<&Scan>, limit: Duration, tell: &d
         if !all_extents {
             return Err("the extent tree changed while it was read, and without a free space tree all of it is needed".to_string());
         }
-        free = Some(groups.iter().zip(filesystem.chunks.values()).map(|(extents, chunk)| gaps(extents, chunk, u64::from(superblock.sector_size))).collect());
+        free = Some(groups.iter().zip(filesystem.chunks.values()).map(|(extents, chunk)| gaps(extents, (chunk.length / u64::from(superblock.sector_size)) as u32)).collect());
     }
     tell(format!("{} extents, in {read} of {leaves} leaves of the extent tree", groups.iter().map(Vec::len).sum::<usize>()));
     if let Some(previous) = previous {
@@ -799,6 +816,7 @@ fn attempt(paths: &[PathBuf], previous: Option<&Scan>, limit: Duration, tell: &d
     let mut result = Vec::new();
     let facts = used.into_iter().zip(groups).zip(free.expect("set above"));
     for ((&start, chunk), ((used, drafts), free)) in filesystem.chunks.iter().zip(facts) {
+        let free = without_kept(free, chunk, u64::from(superblock.sector_size));
         result.push(Group { start, chunk: chunk.clone(), used, extents: drafts.into_iter().map(|draft| draft.extent).collect(), free });
     }
     let wrong = count_wrong(&result, superblock.sector_size);
