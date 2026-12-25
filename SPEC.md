@@ -67,7 +67,7 @@ After a scan, `btrview scan` deletes the scans that it no longer needs: it keeps
 
 PATH is a directory on a mounted btrfs filesystem (`/` by default), or a device, or all devices or image files of a filesystem that isn't mounted. `btrview` opens the viewer on the filesystem's scans; it makes one first if there are none. PATH can also be files that `btrview scan` wrote, for a look at scans from another machine.
 
-`docs/btrview.service` and `docs/btrview.timer` scan once an hour.
+`docs/btrview.service` and `docs/btrview.timer` scan once an hour, and so does the NixOS module `docs/btrview.nix`.
 
 ## The map
 

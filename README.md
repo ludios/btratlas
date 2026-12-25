@@ -76,7 +76,7 @@ The number keys, `o` and `t` switch between *colorings*, or click on their names
 
 A scan takes about as long as `--seconds` says, 5 by default. It always finds where chunks and free space are. On a large filesystem, the time may not be enough to read about all extents, so what the scan didn't get to is shown as "not read by the scan". Entropy, and what zstd would save, are estimates from 16 KiB at a random place in each extent. A later scan takes over what the last one found out about extents that are still there, so the scans know more over time.
 
-Scans are in `/var/lib/btrview`, in files that only root can read, of about 2 bytes for each extent. They don't have any names of files. btrview keeps all scans of the last 2 days, then one for each day, and after 60 days one for each week.
+Scans are in `/var/lib/btrview` (or in `~/.local/state/btrview`, if you aren't root), in files that only you can read, of about 2 bytes for each extent. They don't have any names of files. btrview keeps all scans of the last 2 days, then one for each day, and after 60 days one for each week.
 
 Copies of data are found by their checksums, so btrview doesn't find those that are compressed differently, or that have no checksums.
 
