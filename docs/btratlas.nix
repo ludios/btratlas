@@ -9,6 +9,9 @@ let
       fileset = lib.fileset.unions [ ../src ../Cargo.toml ../Cargo.lock ];
     };
     cargoLock.lockFile = ../Cargo.lock;
+    # nixpkgs has the crate zstd-sys use this zstd instead of compiling its own.
+    nativeBuildInputs = [ pkgs.pkg-config ];
+    buildInputs = [ pkgs.zstd ];
     # The tests make images with mkfs.btrfs.
     nativeCheckInputs = [ pkgs.btrfs-progs ];
     meta.license = lib.licenses.cc0;

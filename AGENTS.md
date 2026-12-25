@@ -162,6 +162,10 @@ If you changed the scanner, the scan file or the lookup of files, also run the t
 
 	tests/loop root@aclank
 
+If you changed `docs/btratlas.nix`, `Cargo.toml` or `Cargo.lock`, also build the NixOS package, which runs `cargo test` too (about a minute):
+
+	nix-build --no-out-link -E 'with import <nixpkgs> {}; (import ./docs/btratlas.nix { inherit pkgs lib; }).environment.systemPackages'
+
 If the format of the scan file changes, increase its version (`MAGIC` in `src/store.rs`): scans of another version are left out of the viewer.
 
 # Using git safely
