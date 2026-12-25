@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""Make a filesystem of made-up files, for screenshots: tools/demo IMAGE MOUNT-POINT BTRVIEW, as root.
+
+It is in the new file IMAGE, of up to 14 GB (/dev/shm is a good place), and stays mounted at the directory MOUNT-POINT.
+In six rounds, this deletes some files, writes others, and changes parts of large ones, and then makes a scan with the
+program BTRVIEW. To take it away again: umount MOUNT-POINT, and delete IMAGE and the scans, whose paths are printed.
+"""
+
+import os
+import random
+import subprocess
+import sys
+
+
+def run(*command):
+    subprocess.run(command, check=True)
+
+
+def write(path, size, source):
+    """Write `size` bytes to the new file `path`: pieces from random places of `source`."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as file:
+        while size > 0:
+            part = min(size, 1 << 20)
+            start = random.randrange(max(len(source) - part, 1))
+            size -= file.write(source[start:start + part])
+
+
+def overwrite(path, count, most, source):
+    """Write to `count` random places of the file `path`, up to `most` blocks of `source` to each."""
+    file = os.open(path, os.O_WRONLY)
+    blocks = os.fstat(file).st_size // 4096
+    for step in range(count):
+        length = random.randint(1, most)
+        os.pwrite(file, source[:4096 * length], 4096 * random.randrange(max(blocks - length, 1)))
+        if step % 500 == 499:
+            os.fsync(file)
+    os.close(file)
+
+
+def age(top, number):
+    """Do what happens in the round `number`, from 0, to the files in the filesystem at `top`."""
+    random.seed(number)
+    noise = random.randbytes(64 << 20)
+    words = " ".join(random.choices("extent chunk leaf node inode tree root block group device stripe sum the of and a to in is it".split(), k=300000)).encode()
+    home = f"{top}/home"
+    is_first = number == 0
+    if not is_first:
+        files = [os.path.join(where, name) for where, _, names in os.walk(home) for name in sorted(names)]
+        files = [path for path in files if not path.endswith((".img", ".sqlite"))]
+        for path in random.sample(files, len(files) * 3 // 10):
+            os.unlink(path)
+    for index in range(260 if is_first else 90):
+        write(f"{home}/photos/{2020 + number}/{index:04}.jpg", int(random.lognormvariate(15, 0.6)), noise)
+    for index in range(40 if is_first else 12):
+        write(f"{home}/music/album {number}/{index:02}.flac", random.randint(15, 40) << 20, noise)
+    for index in range(5 if is_first else 2):
+        write(f"{home}/videos/{number} {index}.mkv", random.randint(100, 330) << 20, noise)
+    for index in range(26000 if is_first else 9000):
+        write(f"{home}/code/project {index % 40}/{number}/{index}.c", int(random.lognormvariate(9, 1.2)) + 1, words)
+    if is_first:
+        write(f"{home}/database.sqlite", 300 << 20, words)
+        write(f"{home}/machine.img", 900 << 20, words)
+    overwrite(f"{home}/database.sqlite", 9000, 4, noise)
+    overwrite(f"{home}/machine.img", 5000, 16, noise)
+    if number == 1:
+        run("btrfs", "-q", "subvolume", "snapshot", "-r", home, f"{top}/snapshot")
+    if number == 2:
+        run("cp", "-r", "--reflink=always", f"{home}/music", f"{home}/music for the car")
+    if number == 3:
+        run("cp", "-r", "--reflink=never", f"{home}/photos/2020", f"{home}/photos/backup")
+        run("btrfs", "-q", "subvolume", "delete", f"{top}/snapshot")
+
+
+def main():
+    if len(sys.argv) != 4:
+        sys.exit(__doc__)
+    image, top, btrview = sys.argv[1:]
+    with open(image, "xb") as file:
+        file.truncate(14 << 30)
+    run("mkfs.btrfs", "-q", "-L", "demo", image)
+    run("mount", "-o", "loop,noatime,commit=5", image, top)
+    run("btrfs", "-q", "subvolume", "create", f"{top}/home")
+    for number in range(6):
+        # Some of the files are compressed.
+        if number in (2, 4):
+            run("mount", "-o", "remount,compress=" + ("zstd" if number == 2 else "no"), top)
+        age(top, number)
+        # Until the deleted snapshot is gone.
+        run("btrfs", "-q", "subvolume", "sync", top)
+        run("sync", "-f", top)
+        run(btrview, "scan", "--seconds", "2", top)
+
+
+if __name__ == "__main__":
+    main()
