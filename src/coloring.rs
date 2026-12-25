@@ -107,7 +107,7 @@ impl Coloring {
             Coloring::Fullness => &[
                 "A chunk that is mostly empty still takes its full size from the devices. If no unallocated space is left, btrfs can't make a chunk for metadata, and writes can fail with \"No space left on device\" while df shows free space.",
                 "btrfs balance start -dusage=N picks the data chunks of which less than N percent is used (or nothing, if N is 0), and writes all that is in them to other chunks, so that it can delete them. -musage=N does so for metadata, and for system chunks too. The chunks that it would pick have the color of picks here; [ and ] change N.",
-                "Beside the map are, for each N, how many chunks that is, and how much is in them. Balance has to write that much again, in as many copies as the profile has. How many chunks are gone at the end depends on how much the other chunks have room for.",
+                "The table in the panel has, for each N, how many chunks that is, and how much is in them. Balance has to write that much again, in as many copies as the profile has. How many chunks are gone at the end depends on how much the other chunks have room for.",
             ],
             Coloring::FreeSpace => &[
                 "btrfs writes data in extents that are each in one piece. A file that is written into short free ranges gets many short extents. So 10 GB free in ranges of 16 KiB is worth less than the same in ranges of 100 MB.",

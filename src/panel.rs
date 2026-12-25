@@ -504,10 +504,10 @@ const KEYS: [(&str, &str); 15] = [
     ("[ ]", "change the N of btrfs balance -dusage=N -musage=N, for the coloring Fullness"),
     ("p", "change the size of the map's pixels, or draw it with characters"),
     ("i", "show the btrees, or go back to the map"),
-    ("PgUp PgDn", "scroll what is beside the map, or the page"),
+    ("PgUp PgDn", "scroll the panel, or the page"),
     ("j k", "the same, by one line"),
     ("?", "show this page, or go back to the map"),
-    ("Ctrl-L", "draw everything again"),
+    ("Ctrl-L", "draw everything, and look the names of files up, again"),
     ("q", "quit"),
 ];
 

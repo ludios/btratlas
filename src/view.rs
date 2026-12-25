@@ -502,12 +502,14 @@ impl View {
         let scan = &self.entries[self.current].outline;
         let mut row = Row::new(width);
         row.put(PLAIN, &format!("Scan {} of {}  ", self.current + 1, self.entries.len())).put(BOLD, &clock(scan.time));
-        if width >= WIDE {
+        // The columns of the scans need the room more.
+        let has_age = width >= 130;
+        if has_age {
             row.put(DIM, &format!("  {} ago", span(now.saturating_sub(scan.time))));
         }
         row.put(PLAIN, &format!("  {} used  ", amount(used(scan))));
         // Where the texts of all scans end.
-        row.to(if width >= WIDE { 76 } else { 52 });
+        row.to(if has_age { 76 } else { 52 });
         // As many scans as there is room for, around the one that is shown.
         let room = width.saturating_sub(row.width + 24).max(1);
         let first = self.current.saturating_sub(room / 2).min(self.entries.len().saturating_sub(room));
