@@ -2,10 +2,10 @@
 
 use crate::coloring::{self, Coloring, Painting, amount, dead_share};
 use crate::format::{Compression, Flags, item, tree};
-use crate::lookup::Users;
+use crate::lookup::{DataExtent, Files};
 use crate::map::{Address, Layout};
 use crate::model::{Checksums, Content, Data, Extent, Form, Group, Scan};
-use crate::row::{BOLD, DIM, PLAIN, REVERSE, on, wrap};
+use crate::row::{BOLD, DIM, PLAIN, REVERSE, ending, on, wrap};
 use std::collections::BTreeMap;
 
 /// What the user can ask for with a key or a click.
@@ -39,6 +39,8 @@ type Row = crate::row::Row<Action>;
 
 /// How wide the names of facts are.
 const LABEL: usize = 11;
+/// How many files the table of those in a square names.
+const MOST_FILES: usize = 12;
 
 /// A length or an address's distance, as people say it who count in powers of two: 128 KiB.
 fn length(bytes: u64) -> String {
@@ -251,9 +253,8 @@ pub struct Place<'a> {
     pub address: Address,
     /// The addresses of the map's square around it: the first, and how many bytes.
     pub square: (Address, u64),
-    /// The files that use the extent, or why they aren't known. None while they are looked up, or if that
-    /// can't be done.
-    pub users: Option<&'a Result<Users, String>>,
+    /// The files in the square. None if they can't be looked up.
+    pub files: Option<&'a Files>,
 }
 
 impl Place<'_> {
@@ -262,14 +263,6 @@ impl Place<'_> {
         let address = self.layout.logical(self.scan, self.address)?;
         let group = self.scan.group_at(address)?;
         Some((group, ((address - group.start) / u64::from(self.scan.sector_size)) as u32))
-    }
-
-    /// The extent of data at the place: its logical address, its length in bytes, and its generation.
-    pub fn data(&self) -> Option<(u64, u64, u32)> {
-        let (group, sector) = self.group()?;
-        let extent = extent_at(group, sector).filter(|extent| matches!(extent.content, Content::Data(_)))?;
-        let size = u64::from(self.scan.sector_size);
-        Some((group.start + u64::from(extent.start) * size, u64::from(extent.length) * size, extent.generation))
     }
 
     /// Where the extent at the place is in the space that the map shows: its first address, and how many bytes. None
@@ -282,7 +275,7 @@ impl Place<'_> {
         let length = u64::from(extent.length) * sector_size;
         match self.address {
             Address::Logical(_) => Some((Address::Logical(group.start + start), length)),
-            Address::Device(device, address) if group.chunk.width() == 1 => {
+            Address::Device(device, address) if group.chunk.is_contiguous() => {
                 let offset = self.layout.logical(self.scan, self.address)? - group.start;
                 Some((Address::Device(device, address - (offset - start)), length))
             }
@@ -359,7 +352,10 @@ impl Place<'_> {
         match extent.content {
             Content::Tree { level: 0, place } => rows.push(fact(width, "Btree", &format!("a leaf, {:.0}% into its tree", f64::from(place) / 2.55))),
             Content::Tree { level, .. } => rows.push(fact(width, "Btree", &format!("a block at level {level}, above the leaves"))),
-            Content::Data(data) => rows.extend(self.describe_data(data, bytes, width)),
+            Content::Data(data) => {
+                rows.extend(self.describe_data(data, bytes, width));
+                rows.extend(self.describe_users(data_extent(scan, group, extent).expect("it has data"), width));
+            }
         }
         rows
     }
@@ -392,22 +388,56 @@ impl Place<'_> {
         if data.is_copy {
             rows.push(fact(width, "Copy", "an extent before it has the same data"));
         }
-        match self.users {
-            None => {}
-            Some(Err(error)) => rows.extend(long_fact(width, "Files now", error)),
-            Some(Ok(users)) => {
-                for (index, name) in users.names.iter().enumerate() {
-                    rows.extend(long_fact(width, if index == 0 { "Files now" } else { "" }, name));
-                }
-                if users.names.is_empty() {
-                    rows.push(fact(width, "Files now", "none with a name"));
-                } else if users.has_more {
-                    rows.push(fact(width, "", "and more"));
-                }
-            }
+        rows
+    }
+
+    /// The files that use `extent`, if they are looked up.
+    fn describe_users(&self, extent: DataExtent, width: usize) -> Vec<Row> {
+        let users = match self.files.and_then(|files| files.of(extent)) {
+            None => return Vec::new(),
+            Some(Err(error)) => return long_fact(width, "Files", error),
+            Some(Ok(None)) => return vec![fact(width, "Files", "the extent is gone since the scan")],
+            Some(Ok(Some(users))) => users,
+        };
+        let mut rows = Vec::new();
+        for (index, name) in users.names.iter().enumerate() {
+            rows.extend(long_fact(width, if index == 0 { "Files" } else { "" }, name));
+        }
+        if users.names.is_empty() {
+            rows.push(fact(width, "Files", "none with a name"));
+        } else if users.has_more {
+            rows.push(fact(width, "", "and more"));
         }
         rows
     }
+
+    /// The table of the files that have the most of the square, if it has several extents and they are looked up.
+    pub fn table_of_files(&self, width: usize) -> Vec<Row> {
+        let Some(files) = self.files.filter(|files| files.has_begun() && files.extents.len() > 1) else {
+            return Vec::new();
+        };
+        let row = |style: &str, bytes: u64, text: &str| {
+            let mut row = Row::new(width);
+            row.right(style, 9, &length(bytes)).put(PLAIN, "  ").put(style, &ending(text, width.saturating_sub(11)));
+            row
+        };
+        let (names, rest) = files.by_name();
+        let mut header = Row::new(width);
+        header.right(DIM, 9, "in square").put(DIM, "  file");
+        let mut rows = vec![header];
+        rows.extend(names.iter().take(MOST_FILES).map(|&(name, bytes)| row(PLAIN, bytes, name)));
+        let others = names.iter().skip(MOST_FILES);
+        let others = (others.clone().map(|&(_, bytes)| bytes).sum(), plural(others.count() as u64, "other file", "other files"));
+        let rest = [others, (rest.nameless, "without a name".to_string()), (rest.gone, "gone since the scan".to_string()), (rest.failed, "couldn't be looked up".to_string()), (rest.unknown, "not looked up".to_string())];
+        rows.extend(rest.iter().filter(|(bytes, _)| *bytes > 0).map(|(bytes, text)| row(DIM, *bytes, text)));
+        rows
+    }
+}
+
+/// `extent` of `group`, in `scan`, if it is one of data.
+pub fn data_extent(scan: &Scan, group: &Group, extent: &Extent) -> Option<DataExtent> {
+    let size = u64::from(scan.sector_size);
+    matches!(extent.content, Content::Data(_)).then(|| DataExtent { address: group.start + u64::from(extent.start) * size, length: u64::from(extent.length) * size, generation: extent.generation })
 }
 
 /// The extent of `group` that has the sector `sector`.

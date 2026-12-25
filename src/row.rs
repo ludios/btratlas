@@ -105,6 +105,20 @@ impl<A> Row<A> {
     }
 }
 
+/// The end of `text`, in up to `width` characters, of which the first is `…` if the start is missing.
+pub fn ending(text: &str, width: usize) -> String {
+    if text.chars().map(width_of).sum::<usize>() <= width {
+        return text.to_string();
+    }
+    let mut used = 1;
+    let fitting = text.char_indices().rev().take_while(|&(_, character)| {
+        used += width_of(character);
+        used <= width
+    });
+    let start = fitting.last().map_or(text.len(), |(start, _)| start);
+    format!("\u{2026}{}", &text[start..])
+}
+
 /// Break `text` into lines of up to `width` characters, at spaces where there are some.
 pub fn wrap(text: &str, width: usize) -> Vec<String> {
     assert!(width >= 2, "every character fits on a line");
@@ -139,6 +153,15 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_text_keeps_its_end() {
+        assert_eq!(ending("abcdef", 6), "abcdef");
+        assert_eq!(ending("abcdef", 5), "\u{2026}cdef");
+        // The wide character doesn't fit.
+        assert_eq!(ending("ab\u{65e5}ef", 4), "\u{2026}ef");
+        assert_eq!(ending("abcdef", 1), "\u{2026}");
+    }
 
     #[test]
     fn a_row_keeps_to_its_width() {

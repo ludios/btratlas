@@ -5,14 +5,14 @@ use crate::disk::{Buffer, Filesystem, find_devices};
 use crate::format::{Compression, STRIPE, tree};
 use crate::image_tests::Directory;
 use crate::model::{Checksums, Content, Data, Form, Scan};
-use crate::panel::extent_at;
-use crate::{lookup, scan};
+use crate::panel::{data_extent, extent_at};
+use crate::{lookup::Finder, scan};
 use std::io::Write;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const SECTOR: usize = 4096;
 const MIB: usize = 1 << 20;
@@ -140,6 +140,23 @@ fn extents(mounted: &Mounted, scan: &Scan) -> Vec<(u64, u32, u32, u32, Data, u16
     found
 }
 
+/// The names of the files that use the extents of `scan` at `addresses`, sorted for each.
+fn names(mounted: &Mounted, scan: &Scan, addresses: &[u64]) -> Vec<Vec<String>> {
+    let devices = find_devices(std::slice::from_ref(&mounted.top)).expect("the devices are found");
+    let mut finder = Finder::open(&devices, scan.fsid).expect("the filesystem can be read");
+    let names = addresses.iter().map(|&address| {
+        let group = scan.group_at(address).expect("a group has the extent");
+        let extent = extent_at(group, ((address - group.start) / SECTOR as u64) as u32).expect("the extent is there");
+        let users = finder.users(data_extent(scan, group, extent).expect("it has data"), 20, Instant::now() + Duration::from_secs(10));
+        let users = users.expect("the filesystem can be read").expect("the extent is still there");
+        assert!(!users.has_more);
+        let mut names = users.names;
+        names.sort_unstable();
+        names
+    });
+    names.collect()
+}
+
 /// Check all that a scan says of a filesystem on `count` devices with the profiles `data` and `metadata`.
 fn check(count: usize, data: &str, metadata: &str) {
     let mounted = Mounted::new(count, &["--data", data, "--metadata", metadata]);
@@ -177,12 +194,7 @@ fn check(count: usize, data: &str, metadata: &str) {
         assert_eq!(of(7).map(|extent| extent.1).sum::<u32>(), 16);
         for &(address, length, file, number, data, references) in &extents {
             let facts = data.file.expect("every extent's file was read");
-            let users = |expected: &[&str]| {
-                let devices = find_devices(std::slice::from_ref(&mounted.top)).expect("the devices are found");
-                let group = scan.group_at(address).expect("a group has the extent");
-                let generation = extent_at(group, ((address - group.start) / SECTOR as u64) as u32).expect("the extent is there").generation;
-                assert_eq!(lookup::users(&devices, address, u64::from(length) * SECTOR as u64, generation).expect("the extent is there").names, expected);
-            };
+            let users = |expected: &[&str]| assert_eq!(names(&mounted, &scan, &[address]), [expected]);
             // The part of the extent, if any, that was written again.
             let dead = if file == 2 { (number + length).min(116).saturating_sub(number.max(100)) } else { 0 };
             let form = if file == 8 || (file == u32::MAX && data.checksums != Checksums::All) { Form::Preallocated } else { Form::Written(Compression::None) };
@@ -271,7 +283,10 @@ fn snapshots_share_until_they_are_written_to() {
         mounted.btrfs(&["subvolume", "snapshot", "/original", name]);
     }
     let scan = mounted.scan(None);
-    assert!(extents(&mounted, &scan).iter().all(|extent| extent.5 == 3), "all three have each extent");
+    let found = extents(&mounted, &scan);
+    assert!(found.iter().all(|extent| extent.5 == 3), "all three have each extent");
+    let extent = found.iter().find(|extent| extent.2 == 300).expect("the file's extent is there");
+    assert_eq!(names(&mounted, &scan, &[extent.0]), [["first/300", "original/300", "second/300"]]);
     assert_eq!(scan.trees.iter().filter(|tree| tree.id >= 256 && tree.leaves > 5).count(), 1, "the shared leaves count for one tree");
 
     // The first scan has what is dead only from before the extents were shared, but nothing of that changed.
@@ -295,12 +310,15 @@ fn snapshots_share_until_they_are_written_to() {
     let references = |file: u32| found.iter().find(|extent| extent.2 == file).expect("the file's extent is there").5;
     assert_eq!((references(7), references(1000), references(300)), (1, 1, 2));
     // These are in leaves that no longer belong to the tree that wrote them.
-    let devices = find_devices(std::slice::from_ref(&mounted.top)).expect("the devices are found");
-    for group in &scan.groups {
-        for extent in group.extents.iter().filter(|extent| matches!(extent.content, Content::Data(_))) {
-            let users = lookup::users(&devices, group.start + u64::from(extent.start) * SECTOR as u64, u64::from(extent.length) * SECTOR as u64, extent.generation).expect("the extent is there");
-            assert!(!users.names.is_empty() && users.names.iter().all(|name| name.starts_with("first/") || name.starts_with("second/")), "{:?}", users.names);
-        }
+    let addresses: Vec<u64> = found.iter().map(|extent| extent.0).collect();
+    for (&(_, _, file, ..), names) in found.iter().zip(names(&mounted, &scan, &addresses)) {
+        let expected = match file {
+            7 => vec!["first/7".to_string()],
+            1000 => vec!["second/7".to_string()],
+            1001 | 1002 => vec!["first/overwritten".to_string(), "second/overwritten".to_string()],
+            file => vec![format!("first/{file}"), format!("second/{file}")],
+        };
+        assert_eq!(names, expected);
     }
 }
 

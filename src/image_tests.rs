@@ -2,12 +2,14 @@
 
 use crate::format::{Compression, Flags, SUPERBLOCKS, crc32c};
 use crate::model::{Checksums, Content, Data, Form, Scan};
-use crate::{lookup, scan, store};
+use crate::lookup::{DataExtent, Files, Finder, Rest};
+use crate::panel::data_extent;
+use crate::{scan, store};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MIB: usize = 1 << 20;
 
@@ -103,14 +105,25 @@ fn check(options: &[&str], compression: Compression) {
     assert_eq!(copies, MIB as u64, "{options:?}");
     assert!(extents.iter().all(|(_, data)| data.checksums == Checksums::All && facts(data).dead_sectors == Some(0)), "{options:?}");
 
+    let mut finder = Finder::open(std::slice::from_ref(&image), scan.fsid).expect("the image can be read");
     for group in &scan.groups {
         for extent in group.extents.iter().filter(|extent| matches!(extent.content, Content::Data(_))) {
-            let users = |generation| lookup::users(std::slice::from_ref(&image), group.start + u64::from(extent.start) * sector, u64::from(extent.length) * sector, generation);
-            let names = users(extent.generation).expect("the extent is there").names;
-            assert!(names.len() == 1 && ["noise", "same noise", "text", "zeros"].contains(&names[0].as_str()), "{options:?}: {names:?}");
-            assert!(users(extent.generation + 1).is_err());
+            let wanted = data_extent(&scan, group, extent).expect("it has data");
+            let users = finder.users(wanted, 20, Instant::now()).expect("the image can be read").expect("the extent is there");
+            assert!(users.names.len() == 1 && !users.has_more && ["noise", "same noise", "text", "zeros"].contains(&users.names[0].as_str()), "{options:?}: {users:?}");
+            assert_eq!(finder.users(DataExtent { generation: wanted.generation + 1, ..wanted }, 20, Instant::now()), Ok(None));
         }
     }
+
+    let wanted = scan.groups.iter().flat_map(|group| group.extents.iter().filter_map(|extent| data_extent(&scan, group, extent)));
+    let mut files = Files::new(wanted.map(|extent| (extent, extent.length)).collect());
+    while !files.is_done() {
+        files.look_up(std::slice::from_ref(&image), scan.fsid);
+    }
+    let (names, rest) = files.by_name();
+    let length_of = |file: &str| names.iter().find(|(name, _)| *name == file).map(|&(_, bytes)| bytes);
+    assert_eq!((names.len(), length_of("noise"), length_of("same noise"), rest), (4, Some(MIB as u64), Some(MIB as u64), Rest::default()), "{options:?}: {names:?}");
+    assert_eq!(names.iter().map(|&(_, bytes)| bytes).sum::<u64>(), extents.iter().map(|&(bytes, _)| bytes).sum::<u64>(), "{options:?}");
 
     let file = directory.0.join("1.scan");
     store::write(&scan, &file).expect("the scan can be written");

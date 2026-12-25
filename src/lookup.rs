@@ -1,131 +1,152 @@
 //! Looking up, in the filesystem as it is now, which files use an extent.
 
 use crate::disk::{Buffer, Filesystem};
-use crate::format::{Block, ExtentItem, FileExtent, Key, Pointer, Reference, RootItem, item, tree, u16_at, u64_at};
-use std::collections::{BTreeSet, HashMap};
+use crate::format::{Block, ExtentItem, FileExtent, Key, Pointer, Reference, RootItem, Uuid, item, tree, u16_at, u64_at};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
-/// How many names are looked up for an extent. One that all snapshots of a large file use can have
+/// How many names are looked up for the selected extent. One in a large file with many snapshots can have
 /// thousands.
 const MOST_NAMES: usize = 20;
-/// How many items are read to find them. Each reference can be an item.
+/// How many items are read of those that say who uses an extent: there can be one for each reference.
 const MOST_ITEMS: usize = 2000;
-/// How many directories deep a file can be, and how many blocks of a btree are asked for the one above
-/// them: more would mean that they go in circles.
+/// How many extents of a square are looked up, those with the most of it first.
+const MOST_EXTENTS: usize = 2000;
+/// For how long extents are looked up before the user can do something again.
+const TURN: Duration = Duration::from_millis(200);
+/// How many directories deep a file can be: more would mean that they go in circles.
 const DEPTH: usize = 1000;
-
-/// The files that use an extent.
-#[derive(Debug, Default, PartialEq)]
-pub struct Users {
-    /// The paths of files, from the filesystem's top, as `readable` returns them.
-    pub names: Vec<String>,
-    /// Whether there are more.
-    pub has_more: bool,
-}
-
+/// How many bytes a compressed extent can have after decompression.
+const COMPRESSED: u64 = 128 * 1024;
 /// The first directory of each tree with files.
 const FIRST_INODE: u64 = 256;
+
+/// An extent of data that a scan found.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DataExtent {
+    /// Its logical address.
+    pub address: u64,
+    pub length: u64,
+    /// The transaction that wrote it.
+    pub generation: u32,
+}
+
+/// The files that use an extent.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Users {
+    /// The paths of files, from the filesystem's top, as `readable` returns them: first those in the subvolumes that
+    /// the extent's references name.
+    pub names: Vec<String>,
+    /// Whether there may be more.
+    pub has_more: bool,
+}
 
 /// An item: its key and its data.
 type Item = (Key, Vec<u8>);
 
-/// A filesystem in which things are looked up.
-struct Finder {
+/// A filesystem in which things are looked up. As it goes on changing, and what was read is kept, it is only good for
+/// a short time.
+pub struct Finder {
     filesystem: Filesystem,
-    /// The root of each tree that was needed so far.
-    roots: HashMap<u64, Pointer>,
+    /// The root of each tree.
+    roots: BTreeMap<u64, Pointer>,
+    /// The blocks of btrees that were read so far.
+    blocks: HashMap<Pointer, Rc<Vec<u8>>>,
     buffer: Box<Buffer>,
 }
 
 impl Finder {
-    /// Add the items from the key `from` up to `to` in the part of a tree at `pointer` to `found`, until it has
-    /// `most`.
-    fn collect(&mut self, pointer: Pointer, from: Key, to: Key, most: usize, found: &mut Vec<Item>) -> Result<(), String> {
-        let superblock = &self.filesystem.superblock;
-        let children = self.filesystem.read(pointer.address, superblock.node_size as usize, &mut self.buffer, |bytes| {
-            let block = Block::check(bytes, pointer, superblock)?;
-            if pointer.level > 0 {
-                return Ok(block.pointers().collect::<Vec<_>>());
-            }
-            let items = block.items().filter(|&(key, _)| key >= from && key <= to);
-            found.extend(items.take(most - found.len()).map(|(key, data)| (key, data.to_vec())));
-            Ok(Vec::new())
-        })?;
-        for (index, &(first, child)) in children.iter().enumerate() {
-            // A child has the keys up to the next one's first.
-            let is_before = children.get(index + 1).is_some_and(|&(next, _)| next <= from);
-            if !is_before && first <= to && found.len() < most {
-                self.collect(child, from, to, most, found)?;
-            }
+    /// Open the filesystem on `devices`. Fails if its UUID isn't `fsid`.
+    pub fn open(devices: &[PathBuf], fsid: Uuid) -> Result<Finder, String> {
+        let filesystem = Filesystem::open(devices)?;
+        if filesystem.superblock.fsid != fsid {
+            return Err("another filesystem is there now".to_string());
         }
-        Ok(())
+        let roots = BTreeMap::from([(tree::ROOT, filesystem.superblock.root_tree)]);
+        let mut finder = Finder { filesystem, roots, blocks: HashMap::new(), buffer: Buffer::new() };
+        let mut roots = Vec::new();
+        finder.visit(tree::ROOT, Key::default(), Key { object: u64::MAX, kind: u8::MAX, offset: u64::MAX }, &mut |key, data| {
+            // A deleted subvolume is there until the kernel has freed its tree.
+            let root = (key.kind == item::ROOT).then_some(data).and_then(RootItem::decode);
+            roots.extend(root.filter(|root| root.references > 0 || !tree::has_files(key.object)).map(|root| (key.object, root.pointer)));
+            true
+        })?;
+        finder.roots.extend(roots);
+        Ok(finder)
     }
 
-    /// The items of the tree with the ID `tree` whose keys have the object `object` and one of the types
-    /// `kinds` (the first and the last), up to MOST_ITEMS.
+    /// The bytes of the block that `pointer` points to, after `Block::check`.
+    fn block(&mut self, pointer: Pointer) -> Result<Rc<Vec<u8>>, String> {
+        if let Some(bytes) = self.blocks.get(&pointer) {
+            return Ok(bytes.clone());
+        }
+        let superblock = &self.filesystem.superblock;
+        let check = |bytes: &[u8]| Block::check(bytes, pointer, superblock).map(|_| bytes.to_vec());
+        let bytes = Rc::new(self.filesystem.read(pointer.address, superblock.node_size as usize, &mut self.buffer, check)?);
+        self.blocks.insert(pointer, bytes.clone());
+        Ok(bytes)
+    }
+
+    /// Call `each` with the items from the key `from` up to `to` of the tree `tree`, until it returns false.
+    fn visit(&mut self, tree: u64, from: Key, to: Key, each: &mut dyn FnMut(Key, &[u8]) -> bool) -> Result<(), String> {
+        let root = *self.roots.get(&tree).ok_or_else(|| format!("there is no tree {tree} any more"))?;
+        self.visit_below(root, from, to, each).map(|_| ())
+    }
+
+    /// Like `visit`, for the part of a tree at `pointer`. Returns whether `each` always returned true.
+    fn visit_below(&mut self, pointer: Pointer, from: Key, to: Key, each: &mut dyn FnMut(Key, &[u8]) -> bool) -> Result<bool, String> {
+        let bytes = self.block(pointer)?;
+        let block = Block::checked(&bytes);
+        if pointer.level == 0 {
+            return Ok(block.items().filter(|&(key, _)| key >= from && key <= to).all(|(key, data)| each(key, data)));
+        }
+        let children: Vec<(Key, Pointer)> = block.pointers().collect();
+        // A child has the keys from its first one up to the next child's.
+        let first = children.partition_point(|&(first, _)| first <= from).saturating_sub(1);
+        for &(_, child) in children[first..].iter().take_while(|&&(first, _)| first <= to) {
+            if !self.visit_below(child, from, to, each)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The items of the tree `tree` whose keys have the object `object` and one of the types `kinds` (the first and the
+    /// last), up to MOST_ITEMS.
     fn items(&mut self, tree: u64, object: u64, kinds: (u8, u8)) -> Result<Vec<Item>, String> {
-        let root = self.root(tree)?;
         let mut found = Vec::new();
-        self.collect(root, Key { object, kind: kinds.0, offset: 0 }, Key { object, kind: kinds.1, offset: u64::MAX }, MOST_ITEMS, &mut found)?;
+        self.visit(tree, Key { object, kind: kinds.0, offset: 0 }, Key { object, kind: kinds.1, offset: u64::MAX }, &mut |key, data| {
+            found.push((key, data.to_vec()));
+            found.len() < MOST_ITEMS
+        })?;
         Ok(found)
     }
 
-    fn root(&mut self, tree: u64) -> Result<Pointer, String> {
-        if tree == tree::ROOT {
-            return Ok(self.filesystem.superblock.root_tree);
-        }
-        if let Some(&root) = self.roots.get(&tree) {
-            return Ok(root);
-        }
-        let items = self.items(tree::ROOT, tree, (item::ROOT, item::ROOT))?;
-        let root = items.last().and_then(|(_, data)| RootItem::decode(data)).ok_or_else(|| format!("there is no tree {tree} any more"))?.pointer;
-        self.roots.insert(tree, root);
-        Ok(root)
-    }
-
-    /// What the extent tree says of the extent at `address`: its item's key and data, and the items for the
-    /// references that didn't fit in there. None if nothing is there now.
+    /// The items of the extent tree about the extent at `address`: its own, and those for the references that
+    /// didn't fit in there. None if nothing is there now.
     fn extent(&mut self, address: u64) -> Result<Option<Vec<Item>>, String> {
         let items = self.items(tree::EXTENT, address, (item::EXTENT, item::SHARED_DATA_REF))?;
         Ok(items.first().is_some_and(|(key, _)| matches!(key.kind, item::EXTENT | item::METADATA)).then_some(items))
     }
 
-    /// The references that `items`, from `extent`, have.
-    fn references(items: &[Item]) -> Vec<Reference> {
-        let mut references = ExtentItem::decode(items[0].0, &items[0].1).map_or(Vec::new(), |item| item.inline_references());
-        references.extend(items[1..].iter().filter_map(|(key, data)| Reference::decode(key.kind, key.offset, data)));
-        references
-    }
-
-    /// A pointer to the block of a btree at `address`, and one of the trees that have it now.
-    fn block(&mut self, address: u64) -> Result<(Pointer, u64), String> {
-        let gone = || format!("the btree's block at {address} is gone");
-        let mut pointer = None;
-        let mut next = address;
-        for _ in 0..DEPTH {
-            let items = self.extent(next)?.ok_or_else(gone)?;
-            let found = ExtentItem::decode(items[0].0, &items[0].1).ok_or_else(gone)?;
-            pointer = pointer.or(Some(Pointer { address, generation: found.generation, level: found.level.ok_or_else(gone)? }));
-            let references = Finder::references(&items);
-            if let Some(root) = references.iter().find_map(|reference| if let Reference::Tree { root } = reference { Some(*root) } else { None }) {
-                return Ok((pointer.expect("set above"), root));
-            }
-            // It belongs to whichever trees have the block above it.
-            next = references.iter().find_map(|reference| if let Reference::SharedTree { parent } = reference { Some(*parent) } else { None }).ok_or_else(gone)?;
-        }
-        Err(gone())
-    }
-
-    /// The inodes that `reference`, one to the extent at `address`, is from: each with its tree's ID.
-    fn inodes(&mut self, address: u64, reference: Reference) -> Result<Vec<(u64, u64)>, String> {
+    /// Where files can use `extent` according to `reference`, one of its references: the inode's number, and the first
+    /// and the last offset in the file at which there can be an item for it.
+    fn places(&mut self, extent: DataExtent, reference: Reference) -> Result<Vec<(u64, u64, u64)>, String> {
         match reference {
-            Reference::File { root, inode, .. } => Ok(vec![(root, inode)]),
+            Reference::File { inode, offset, .. } => {
+                // Below 0 if the file has only a later part of the extent.
+                let first = if (offset as i64) < 0 { 0 } else { offset };
+                Ok(vec![(inode, first, offset.wrapping_add(extent.length.max(COMPRESSED) - 1))])
+            }
             Reference::SharedFile { parent, .. } => {
-                let (pointer, root) = self.block(parent)?;
-                let mut items = Vec::new();
-                self.collect(pointer, Key::default(), Key { object: u64::MAX, kind: u8::MAX, offset: u64::MAX }, usize::MAX, &mut items)?;
-                let is_user = |key: &Key, data: &[u8]| key.kind == item::EXTENT_DATA && matches!(FileExtent::decode(data), Some(FileExtent::Regular(extent)) if extent.address == address);
-                Ok(items.iter().filter(|(key, data)| is_user(key, data)).map(|(key, _)| (root, key.object)).collect())
+                let items = self.extent(parent)?;
+                let leaf = items.as_ref().and_then(|items| ExtentItem::decode(items[0].0, &items[0].1)).filter(|item| item.level == Some(0));
+                let pointer = Pointer { address: parent, generation: leaf.ok_or("a leaf that used the extent is gone")?.generation, level: 0 };
+                let bytes = self.block(pointer)?;
+                let users = Block::checked(&bytes).items().filter(|&(key, data)| is_user(extent, key, data));
+                Ok(users.map(|(key, _)| (key.object, key.offset, key.offset)).collect())
             }
             Reference::Tree { .. } | Reference::SharedTree { .. } => Ok(Vec::new()),
         }
@@ -152,8 +173,8 @@ impl Finder {
         Ok(names)
     }
 
-    /// The path of the inode `inode` of the tree `tree` from the filesystem's top, as it is with the name
-    /// `name` in the directory `directory` of that tree.
+    /// The path, from the filesystem's top, of what has the name `name` in the directory with the inode `directory` of
+    /// the tree `tree`.
     fn path(&mut self, tree: u64, directory: u64, name: Vec<u8>) -> Result<Vec<u8>, String> {
         let mut tree = tree;
         let mut directory = directory;
@@ -178,46 +199,138 @@ impl Finder {
         }
         Err("the file's directories go in circles".to_string())
     }
-}
 
-/// Find the files that use the extent of data at the logical address `address` with `length` bytes, which
-/// the transaction `generation` wrote, on the filesystem on `devices`. Fails if the extent isn't there
-/// any more.
-pub fn users(devices: &[PathBuf], address: u64, length: u64, generation: u32) -> Result<Users, String> {
-    let mut finder = Finder { filesystem: Filesystem::open(devices)?, roots: HashMap::new(), buffer: Buffer::new() };
-    let items = finder.extent(address)?.filter(|items| {
-        let (key, data) = &items[0];
-        key.kind == item::EXTENT && key.offset == length && ExtentItem::decode(*key, data).is_some_and(|item| item.generation == u64::from(generation))
-    });
-    let items = items.ok_or("the extent isn't there any more")?;
-    let mut inodes = BTreeSet::new();
-    let mut names = BTreeSet::new();
-    let mut has_more = items.len() >= MOST_ITEMS;
-    let mut problem = None;
-    for reference in Finder::references(&items) {
-        for (tree, inode) in finder.inodes(address, reference)? {
-            if names.len() >= MOST_NAMES {
-                has_more = true;
-                break;
-            }
-            if !inodes.insert((tree, inode)) {
-                continue;
-            }
-            // A file that was deleted while it is open has no name.
-            for (directory, name) in finder.names(tree, inode).unwrap_or_default() {
-                match finder.path(tree, directory, name) {
-                    Ok(path) => {
-                        names.insert(readable(&path));
+    /// Find up to `most` names of files that use `extent`, and after `deadline` only the first. None if the extent isn't
+    /// there any more.
+    pub fn users(&mut self, extent: DataExtent, most: usize, deadline: Instant) -> Result<Option<Users>, String> {
+        let is_same = |items: &Vec<Item>| {
+            let (key, data) = &items[0];
+            key.kind == item::EXTENT && key.offset == extent.length && ExtentItem::decode(*key, data).is_some_and(|item| item.generation == u64::from(extent.generation))
+        };
+        let Some(items) = self.extent(extent.address)?.filter(is_same) else {
+            return Ok(None);
+        };
+        let mut references = ExtentItem::decode(items[0].0, &items[0].1).map_or(Vec::new(), |item| item.inline_references());
+        references.extend(items[1..].iter().filter_map(|(key, data)| Reference::decode(key.kind, key.offset, data)));
+        // In the same order each time, so that the first name is mostly the same one for all extents of a file.
+        references.sort_by_key(|reference| match *reference {
+            Reference::File { root, inode, offset, .. } => (root, inode, offset),
+            Reference::SharedFile { parent, .. } => (u64::MAX, parent, 0),
+            Reference::Tree { .. } | Reference::SharedTree { .. } => (u64::MAX, u64::MAX, 0),
+        });
+        let mut users = Users { names: Vec::new(), has_more: items.len() >= MOST_ITEMS };
+        let mut seen = HashSet::new();
+        let subvolumes: Vec<u64> = self.roots.keys().copied().filter(|&tree| tree::has_files(tree)).collect();
+        for reference in references {
+            // A snapshot has the same inodes, at the same places in their files, but the extent's references only name the
+            // tree that the snapshot was made of, or a leaf that all of them share.
+            let named = if let Reference::File { root, .. } = reference { Some(root) } else { None };
+            let trees = named.into_iter().chain(subvolumes.iter().copied().filter(|&tree| Some(tree) != named));
+            let places = self.places(extent, reference)?;
+            for (tree, &(inode, first, last)) in trees.flat_map(|tree| places.iter().map(move |place| (tree, place))) {
+                if seen.contains(&(tree, inode)) || !self.roots.contains_key(&tree) {
+                    continue;
+                }
+                let mut is_there = false;
+                let key = |offset: u64| Key { object: inode, kind: item::EXTENT_DATA, offset };
+                self.visit(tree, key(first), key(last), &mut |key, data| {
+                    is_there = is_user(extent, key, data);
+                    !is_there
+                })?;
+                if !is_there {
+                    continue;
+                }
+                seen.insert((tree, inode));
+                // A file that was deleted while it is open has no name.
+                for (directory, name) in self.names(tree, inode)? {
+                    if users.names.len() >= most || !users.names.is_empty() && Instant::now() > deadline {
+                        users.has_more = true;
+                        return Ok(Some(users));
                     }
-                    Err(error) => problem = Some(error),
+                    users.names.push(readable(&self.path(tree, directory, name)?));
                 }
             }
         }
+        Ok(Some(users))
     }
-    if let Some(problem) = problem.filter(|_| names.is_empty()) {
-        return Err(problem);
+}
+
+/// Whether the item with the key `key` and the data `data` is a file's use of `extent`.
+fn is_user(extent: DataExtent, key: Key, data: &[u8]) -> bool {
+    key.kind == item::EXTENT_DATA && matches!(FileExtent::decode(data), Some(FileExtent::Regular(used)) if used.address == extent.address)
+}
+
+/// The files in a square of the map, as far as they were looked up.
+pub struct Files {
+    /// The extents of data in the square, each with how many bytes of it are in there, in the order in which they are
+    /// looked up.
+    pub extents: Vec<(DataExtent, u64)>,
+    /// What was found for the first ones; see `Finder::users`.
+    users: Vec<Result<Option<Users>, String>>,
+}
+
+/// What the bytes of a square belong to, if it isn't a file with a name.
+#[derive(Debug, Default, PartialEq)]
+pub struct Rest {
+    /// Files without a name: they were deleted, but something still has them open.
+    pub nameless: u64,
+    /// Extents that aren't there any more.
+    pub gone: u64,
+    /// Those that couldn't be looked up, and those that weren't yet.
+    pub failed: u64,
+    pub unknown: u64,
+}
+
+impl Files {
+    pub fn new(extents: Vec<(DataExtent, u64)>) -> Files {
+        Files { extents, users: Vec::new() }
     }
-    Ok(Users { names: names.into_iter().collect(), has_more })
+
+    pub fn has_begun(&self) -> bool {
+        !self.users.is_empty()
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.users.len() >= self.extents.len().min(MOST_EXTENTS)
+    }
+
+    /// Look up the next extents in the filesystem on `devices`, which has the UUID `fsid`, for a moment.
+    pub fn look_up(&mut self, devices: &[PathBuf], fsid: Uuid) {
+        let deadline = Instant::now() + TURN;
+        match Finder::open(devices, fsid) {
+            Ok(mut finder) => {
+                while !self.is_done() && (Instant::now() < deadline || !self.has_begun()) {
+                    let most = if self.has_begun() { 1 } else { MOST_NAMES };
+                    self.users.push(finder.users(self.extents[self.users.len()].0, most, deadline));
+                }
+            }
+            Err(error) => self.users.resize(self.extents.len().min(MOST_EXTENTS), Err(error)),
+        }
+    }
+
+    /// Which files use `extent`, if that was looked up.
+    pub fn of(&self, extent: DataExtent) -> Option<&Result<Option<Users>, String>> {
+        self.users.get(self.extents.iter().position(|&(other, _)| other == extent)?)
+    }
+
+    /// How many bytes of the square each file has, the most first, and what else there is. The extents that several files
+    /// use only count for the first one.
+    pub fn by_name(&self) -> (Vec<(&str, u64)>, Rest) {
+        let mut names: HashMap<&str, u64> = HashMap::new();
+        let mut rest = Rest::default();
+        for (index, &(_, bytes)) in self.extents.iter().enumerate() {
+            let place = match self.users.get(index) {
+                Some(Ok(Some(users))) => users.names.first().map_or(&mut rest.nameless, |name| names.entry(name).or_default()),
+                Some(Ok(None)) => &mut rest.gone,
+                Some(Err(_)) => &mut rest.failed,
+                None => &mut rest.unknown,
+            };
+            *place += bytes;
+        }
+        let mut names: Vec<(&str, u64)> = names.into_iter().collect();
+        names.sort_unstable_by_key(|&(name, bytes)| (std::cmp::Reverse(bytes), name));
+        (names, rest)
+    }
 }
 
 /// `name` as text that can be shown on a terminal: bytes that aren't UTF-8 are escaped, and so are

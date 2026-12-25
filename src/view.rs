@@ -1,11 +1,10 @@
 //! The viewer: the map on the terminal, and what the keys and the mouse do.
 
 use crate::coloring::{Color, Coloring, Painting, Subject, amount, paint};
-use crate::format::STRIPE;
-use crate::lookup::{self, Users};
+use crate::lookup::Files;
 use crate::map::{Address, Camera, Frame, Layout, Size, Space};
 use crate::model::Scan;
-use crate::panel::{self, Action, Place, span};
+use crate::panel::{self, Action, Place, data_extent, span};
 use crate::row::{BOLD, DIM, PLAIN, REVERSE, on};
 use crate::sixel;
 use crate::store;
@@ -178,10 +177,6 @@ enum Picture {
     Image(Rc<String>),
 }
 
-/// The files that use an extent: its logical address, its length in bytes and its generation, and what the
-/// lookup found.
-type Lookup = ((u64, u64, u32), Result<Users, String>);
-
 pub struct View {
     entries: Vec<Entry>,
     directory: Option<PathBuf>,
@@ -206,7 +201,8 @@ pub struct View {
     is_new_selection: bool,
     /// Which of SIDES the map's pixels have, or None for characters.
     side: Option<usize>,
-    lookup: Option<Lookup>,
+    /// The files in a square of a scan: the scan's file, and the square's first address and length.
+    files: Option<((PathBuf, Address, u64), Files)>,
     painting: Option<(PaintingKey, Rc<Painting>)>,
     picture: Option<(PictureKey, Picture)>,
 }
@@ -283,7 +279,7 @@ impl View {
             panel_offset: 0,
             is_new_selection: false,
             side: Some(1),
-            lookup: None,
+            files: None,
             painting: None,
             picture: None,
         })
@@ -401,7 +397,7 @@ impl View {
         }
         let size = area.size();
         let mut pixels = layout.draw(scan, painting, camera, size, NOWHERE);
-        if let Some(place) = self.place(scan, painting, layout, camera, size) {
+        if let Some(place) = self.place(scan, painting, layout, camera) {
             if let Some((address, length)) = place.extent() {
                 let [edge, inside] = layout.outline(camera, size, address, length);
                 // If there is nothing inside, the outline would hide the extent.
@@ -431,13 +427,12 @@ impl View {
     }
 
     /// The selected place, if there is one.
-    fn place<'a>(&'a self, scan: &'a Scan, painting: &'a Painting, layout: &'a Layout, camera: Camera, size: Size) -> Option<Place<'a>> {
+    fn place<'a>(&'a self, scan: &'a Scan, painting: &'a Painting, layout: &'a Layout, camera: Camera) -> Option<Place<'a>> {
         let address = self.selected?;
         let square = layout.square_of(address, camera.zoom)?;
-        let mut place = Place { scan, layout, painting, address, square, users: None };
-        assert!(size.0 > 0, "the map has pixels");
-        place.users = self.lookup.as_ref().filter(|(extent, _)| place.data() == Some(*extent)).map(|(_, users)| users);
-        Some(place)
+        let is_same = |(path, start, length): &(PathBuf, Address, u64)| *path == self.entries[self.current].path && (*start, *length) == square;
+        let files = self.files.as_ref().filter(|(key, _)| is_same(key)).map(|(_, files)| files);
+        Some(Place { scan, layout, painting, address, square, files })
     }
 
     /// The first line: which scan is shown, and all scans. `now` is the time in seconds since 1970.
@@ -517,7 +512,8 @@ impl View {
             end = add(panel::balance(scan, self.usage, width));
         }
         let start = end;
-        let end = add(place.map_or(Vec::new(), |place| place.describe(width)));
+        add(place.map_or(Vec::new(), |place| place.describe(width)));
+        let end = add(place.map_or(Vec::new(), |place| place.table_of_files(width)));
         (rows, start..end)
     }
 
@@ -554,7 +550,7 @@ impl View {
         // Under the map, the panel has as many lines as are left.
         let first = if is_beside { 1 } else { 1 + area.lines };
         let room = (1 + lines).saturating_sub(first);
-        let place = self.place(&scan, &painting, &layout, camera, area.size());
+        let place = self.place(&scan, &painting, &layout, camera);
         let (rows, about) = self.panel(&scan, &painting, place.as_ref(), columns);
         let mut offset = self.panel_offset;
         if std::mem::take(&mut self.is_new_selection) {
@@ -571,20 +567,7 @@ impl View {
     /// The place to select in the square of the map that has the `length` addresses from `address`: the start of
     /// the extent that has most of it, or `address` if there is none.
     fn best_in(&self, scan: &Scan, layout: &Layout, address: Address, length: u64) -> Address {
-        let Some(logical) = layout.logical(scan, address) else {
-            return address;
-        };
-        let group = scan.group_at(logical).expect("the logical address is in a group");
-        // Beyond the end of a stripe, the addresses go on elsewhere.
-        let length = if group.chunk.width() > 1 && matches!(address, Address::Device(..)) { length.min(STRIPE - logical % STRIPE) } else { length };
-        let sector_size = u64::from(scan.sector_size);
-        let start = (logical - group.start) / sector_size;
-        let end = (logical - group.start + length).div_ceil(sector_size);
-        let first = group.extents.partition_point(|extent| u64::from(extent.start + extent.length) <= start);
-        let overlaps = group.extents[first..].iter().map(|extent| (u64::from(extent.start), u64::from(extent.length))).take_while(|&(from, _)| from < end);
-        // The first of several that have as much.
-        let best = overlaps.max_by_key(|&(from, length)| ((from + length).min(end) - from.max(start), std::cmp::Reverse(from)));
-        best.map_or(address, |(from, _)| address.after((from.max(start) - start) * sector_size))
+        layout.extents_in(scan, address, length).first().map_or(address, |overlap| overlap.first)
     }
 
     fn select(&mut self, address: Address) {
@@ -701,15 +684,42 @@ impl View {
         self.camera = (camera.zoom > 0).then_some(camera);
     }
 
-    /// The extent whose files aren't looked up yet, if one is selected and that is possible.
-    fn wanted(&mut self, area: Area) -> Result<Option<(u64, u64, u32)>, String> {
-        if self.devices.is_none() || self.page != Page::Map || self.selected.is_none() {
+    /// The files in the selected square, if some of them aren't looked up yet and that is possible. That needs the
+    /// filesystem to be there; and as names aren't in the scans, only the newest scan has them.
+    fn unknown_files(&mut self, area: Area) -> Result<Option<&mut Files>, String> {
+        let Some(selected) = self.selected.filter(|_| self.devices.is_some() && self.page == Page::Map && self.current == self.entries.len() - 1) else {
             return Ok(None);
-        }
-        let (scan, painting) = self.paint()?;
+        };
+        let (scan, _) = self.paint()?;
         let (layout, camera) = self.layout(&scan, area.size());
-        let place = self.place(&scan, &painting, &layout, camera, area.size());
-        Ok(place.filter(|place| place.users.is_none()).and_then(|place| place.data()))
+        let Some((start, length)) = layout.square_of(selected, camera.zoom) else {
+            return Ok(None);
+        };
+        let key = (self.entries[self.current].path.clone(), start, length);
+        if self.files.as_ref().is_none_or(|(old, _)| *old != key) {
+            let overlaps = layout.extents_in(&scan, start, length);
+            let mut extents: Vec<_> = overlaps.iter().filter_map(|overlap| {
+                let group = &scan.groups[overlap.group];
+                Some((data_extent(&scan, group, &group.extents[overlap.extent])?, overlap.bytes))
+            }).collect();
+            // The selected one comes first, as the panel says more of it.
+            let logical = layout.logical(&scan, selected).unwrap_or(u64::MAX);
+            extents.sort_by_key(|(extent, _)| !(extent.address..extent.address + extent.length).contains(&logical));
+            self.files = Some((key, Files::new(extents)));
+        }
+        Ok(self.files.as_mut().map(|(_, files)| files).filter(|files| !files.is_done()))
+    }
+
+    /// Look up more of the files in the selected square, if there are any that aren't yet.
+    fn look_up_files(&mut self, area: Area) -> Result<(), String> {
+        let devices = self.devices.clone().unwrap_or_default();
+        let fsid = self.entries[self.current].outline.fsid;
+        if let Some(files) = self.unknown_files(area)? {
+            let is_first = !files.has_begun();
+            files.look_up(&devices, fsid);
+            self.is_new_selection |= is_first;
+        }
+        Ok(())
     }
 }
 
@@ -814,14 +824,12 @@ pub fn show(source: Source, side: Option<usize>) -> Result<Option<usize>, String
         let inputs = match waiting.take().filter(|inputs| !inputs.is_empty()) {
             Some(inputs) => inputs,
             None => {
-                let wanted = view.wanted(area)?;
-                let Some(inputs) = terminal.inputs(if wanted.is_some() { PAUSE } else { 1000 }) else {
+                let patience = view.unknown_files(area)?.map_or(1000, |files| if files.has_begun() { 0 } else { PAUSE });
+                let Some(inputs) = terminal.inputs(patience) else {
                     return Ok(view.side);
                 };
-                if let Some((address, length, generation)) = wanted.filter(|_| inputs.is_empty()) {
-                    let users = lookup::users(view.devices.as_ref().expect("the lookup is possible"), address, length, generation);
-                    view.lookup = Some(((address, length, generation), users));
-                    view.is_new_selection = true;
+                if inputs.is_empty() {
+                    view.look_up_files(area)?;
                 }
                 inputs
             }

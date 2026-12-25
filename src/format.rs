@@ -340,7 +340,7 @@ impl Chunk {
         let is_possible = count > chunk.parities() && count.is_multiple_of(chunk.mirrors());
         let fits = |&(_, start): &(u64, u64)| start.checked_add(length).is_some();
         // Without stripes, a chunk that btrfs-convert made can end anywhere.
-        let is_whole = || length.is_multiple_of(if chunk.width() == 1 && chunk.parities() == 0 { 4096 } else { chunk.width() * STRIPE });
+        let is_whole = || length.is_multiple_of(if chunk.is_contiguous() { 4096 } else { chunk.width() * STRIPE });
         (is_possible && length > 0 && is_whole() && chunk.stripes.iter().all(fits)).then_some(chunk)
     }
 
@@ -377,6 +377,12 @@ impl Chunk {
     /// Over how many parts each row of stripes spreads its data: 1 if the chunk isn't striped.
     pub fn width(&self) -> u64 {
         (self.stripes.len() / self.mirrors() - self.parities()) as u64
+    }
+
+    /// Whether each part of the chunk on a device has consecutive logical addresses. The others have stripes, or parity
+    /// among the data.
+    pub fn is_contiguous(&self) -> bool {
+        self.width() == 1 && self.parities() == 0
     }
 
     /// How many bytes the chunk has on each of its devices.
@@ -478,6 +484,11 @@ impl<'a> Block<'a> {
             })
         };
         if fits { Ok(block) } else { Err(format!("the btree's block at {address} is damaged")) }
+    }
+
+    /// Take `bytes` for a block that `check` accepted before.
+    pub fn checked(bytes: &'a [u8]) -> Block<'a> {
+        Block(bytes)
     }
 
     /// How many items or pointers it has.

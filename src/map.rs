@@ -219,6 +219,17 @@ pub struct Layout {
     parts: BTreeMap<u64, Vec<Part>>,
 }
 
+/// An extent that has some of a range of addresses.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Overlap {
+    /// The index of its block group, and its own in there.
+    pub group: usize,
+    pub extent: usize,
+    /// The first of the addresses that it has, and how many it has.
+    pub first: Address,
+    pub bytes: u64,
+}
+
 /// Which part of the map is shown, and how large.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Camera {
@@ -512,15 +523,14 @@ impl Layout {
             }
             let end = range.end.min(part.start + part.length);
             let chunk = &scan.groups[part.group].chunk;
-            let width = chunk.width();
-            if width == 1 && chunk.parities() == 0 {
+            if chunk.is_contiguous() {
                 classes_in(scan, painting, part.group, start - part.start, end - start, each);
                 start = end;
             } else if end - start > 16 * STRIPE {
                 // So many stripes that their classes are about those of the rows of stripes that they
                 // are in.
                 let parity = (end - start) * chunk.parities() as u64 / chunk.stripes.len() as u64;
-                let row = |address: u64| (address - part.start) / STRIPE * STRIPE * width;
+                let row = |address: u64| (address - part.start) / STRIPE * STRIPE * chunk.width();
                 let bytes = row(end) - row(start);
                 classes_in(scan, painting, part.group, row(start), bytes, &mut |class, amount| {
                     each(class, (amount as f64 / bytes as f64 * (end - start - parity) as f64) as u64);
@@ -556,6 +566,58 @@ impl Layout {
                 Some(group.start + offset)
             }
         }
+    }
+
+    /// Call `each` with the parts of the `length` addresses from `address` that are in chunks of `scan` and aren't parity:
+    /// how far each is from `address`, the index of its block group, how far it is from the group's start, and how
+    /// many bytes it has.
+    fn pieces(&self, scan: &Scan, address: Address, length: u64, mut each: impl FnMut(u64, usize, u64, u64)) {
+        let (device, address) = match address {
+            Address::Logical(address) => {
+                let index = scan.groups.partition_point(|group| group.start <= address).checked_sub(1);
+                if let Some((index, group)) = index.map(|index| (index, &scan.groups[index])).filter(|(_, group)| address - group.start < group.chunk.length) {
+                    each(0, index, address - group.start, length.min(group.start + group.chunk.length - address));
+                }
+                return;
+            }
+            Address::Device(device, address) => (device, address),
+        };
+        let parts = self.parts.get(&device).map_or(&[][..], Vec::as_slice);
+        let first = parts.partition_point(|part| part.start + part.length <= address);
+        for part in parts[first..].iter().take_while(|part| part.start < address + length) {
+            let chunk = &scan.groups[part.group].chunk;
+            let end = (address + length).min(part.start + part.length);
+            let mut start = address.max(part.start);
+            while start < end {
+                let next = if chunk.is_contiguous() { end } else { end.min((start - part.start + 1).next_multiple_of(STRIPE) + part.start) };
+                if let Some(offset) = chunk.logical(part.stripe, start - part.start) {
+                    each(start - address, part.group, offset, next - start);
+                }
+                start = next;
+            }
+        }
+    }
+
+    /// The extents that have some of the `length` addresses from `address` in `scan`, those that have the most first.
+    pub fn extents_in(&self, scan: &Scan, address: Address, length: u64) -> Vec<Overlap> {
+        let sector_size = u64::from(scan.sector_size);
+        let mut found: HashMap<(usize, usize), Overlap> = HashMap::new();
+        self.pieces(scan, address, length, |distance, group, offset, length| {
+            let extents = &scan.groups[group].extents;
+            let first = extents.partition_point(|extent| u64::from(extent.start + extent.length) * sector_size <= offset);
+            for (index, extent) in extents.iter().enumerate().skip(first) {
+                let start = (u64::from(extent.start) * sector_size).max(offset);
+                let end = (u64::from(extent.start + extent.length) * sector_size).min(offset + length);
+                if start >= end {
+                    break;
+                }
+                let first = address.after(distance + start - offset);
+                found.entry((group, index)).or_insert(Overlap { group, extent: index, first, bytes: 0 }).bytes += end - start;
+            }
+        });
+        let mut found: Vec<Overlap> = found.into_values().collect();
+        found.sort_unstable_by_key(|overlap| (std::cmp::Reverse(overlap.bytes), overlap.group, overlap.extent));
+        found
     }
 
     /// The picture of `size` that `camera` shows of `painting`, which is of `scan`: its pixels, in rows
