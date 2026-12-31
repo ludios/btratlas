@@ -688,7 +688,7 @@ fn read_anatomy(filesystem: &Filesystem, walk: &Walk, clock: &mut Vec<(u64, u64)
         for (key, data) in block.items() {
             let entry = items.entry(key.kind).or_default();
             entry.0 += 1;
-            entry.1 += 25 + data.len() as u64;
+            entry.1 += (format::ITEM + data.len()) as u64;
         }
         (block.used() as u64, items, created(block))
     });
