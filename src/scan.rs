@@ -238,7 +238,10 @@ fn read_free(places: &Places) -> Result<Vec<Vec<(u32, u32)>>, String> {
     })?;
     let mut free: Vec<Vec<(u32, u32)>> = vec![Vec::new(); places.starts.len()];
     for (address, length) in ranges.into_iter().flatten() {
-        let (group, start) = places.group_of(address).ok_or_else(|| format!("free space at {address} isn't in a block group"))?;
+        // Versions of mkfs.btrfs before 6.16.1 delete their temporary chunks, but leave the free space of those in the tree.
+        let Some((group, start)) = places.group_of(address) else {
+            continue;
+        };
         let length = (length / sector) as u32;
         // A range that goes on from one bitmap to the next was cut in two.
         match free[group].last_mut() {

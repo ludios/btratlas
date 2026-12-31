@@ -38,6 +38,8 @@ The first three rows are always read whole, even if that takes longer than the t
 
 Older filesystems can lack two of the trees. Without a block group tree, the block groups are in the extent tree, and btratlas reads the leaves that have them. Without a free space tree, what is free is what no extent has, so then the extent tree is read whole too.
 
+Versions of mkfs.btrfs before 6.16.1 make temporary chunks at 1 MiB and at 5 MiB and delete them again, but leave their free space in the free space tree. The kernel doesn't notice, because it looks up the free space of each block group that exists; Linux 7.0 and later delete those leftovers when they mount the filesystem for writing. btratlas reads the whole tree, and leaves out free space that is in no chunk.
+
 **Reading a filesystem that changes.** btrfs never overwrites a tree block that the last superblock leads to; it reuses a freed one only after a later superblock was written. Each pointer in a tree has the generation of the block that it points to. btratlas compares it, the block's address, level, UUID and checksum, so it notices a reused block. If a copy of a block is wrong or can't be read, btratlas reads the other copies. If all are wrong, and the block belongs to the first three rows, the scan starts again if there is a newer superblock by then, up to four times; otherwise the filesystem is damaged, and the scan fails. If the block is a leaf of the others, what it would have told is unknown. So is what lies below a block of a subvolume that is being deleted, because btrfs frees those blocks bit by bit.
 
 Samples of data can't be checked like that. If an extent is freed during a scan, and its place is written again within the same seconds, its sample is of the wrong data.
@@ -136,7 +138,7 @@ In the logical space, chunks that only other scans have keep an empty tile, so t
 ## Tests
 
 - Unit tests for the on-disk format, the Hilbert curve, the scan file and the colorings.
-- Tests on images that `mkfs.btrfs --rootdir` makes, without root: with each checksum type, node size, sector size and compression, and without the trees that older filesystems lack.
+- Tests on images that `mkfs.btrfs --rootdir` makes, without root: with each checksum type, node size, sector size and compression, without the trees that older filesystems lack, and with the free space of a deleted chunk that older versions of mkfs.btrfs left.
 - `tests/loop HOST`, as root on a machine for testing: makes filesystems on loop devices with every RAID profile, snapshots, reflinks, overwrites and deletions. Each sector of the files says which one it is, so the tests know what has to be where, in every copy. They also compare the used bytes, and those kept for superblocks, with what the kernel says in `/sys/fs/btrfs`.
 - In a scan that read the whole extent tree, extents, free space and superblocks must fill each chunk exactly, and the extents must add up to the used bytes in its block group item. If they don't, the scan says so.
 

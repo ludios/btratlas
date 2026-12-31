@@ -1,6 +1,6 @@
 //! Tests of whole scans, of images that mkfs.btrfs fills without root.
 
-use crate::format::{Compression, Flags, SUPERBLOCKS, Uuid, crc32c};
+use crate::format::{Compression, Flags, HEADER, ITEM, SUPERBLOCKS, Uuid, crc32c, item, tree};
 use crate::model::{Checksums, Content, Data, Form, Scan};
 use crate::lookup::{DataExtent, Files, Finder, Rest};
 use crate::panel::data_extent;
@@ -171,6 +171,39 @@ fn images_without_the_newer_trees() {
     check(&["--features", "^free-space-tree,^block-group-tree"], Compression::None);
     check(&["--features", "^free-space-tree"], Compression::None);
     check(&["--features", "^block-group-tree"], Compression::None);
+}
+
+#[test]
+fn free_space_that_is_not_in_a_chunk_is_left_out() {
+    let directory = Directory::new();
+    let path = make_image(&directory.0, &["--nodesize", "16k", "--csum", "crc32c"]);
+    let scan = || scan::scan(std::slice::from_ref(&path), None, Duration::from_secs(5), &|_| ()).expect("the scan works");
+    let before = scan();
+    let image = std::fs::File::options().read(true).write(true).open(&path).expect("the image can be opened");
+    let mut block = [0; 16 << 10];
+    let mut edited = 0;
+    for start in (0..image.metadata().expect("the image is there").len()).step_by(block.len()) {
+        image.read_exact_at(&mut block, start).expect("the image can be read");
+        if block[32..48] != before.fsid.0 || block[88..96] != tree::FREE_SPACE.to_le_bytes() {
+            continue;
+        }
+        // Add an item at the start of the leaf, as versions of mkfs.btrfs before 6.16.1 left it there: 4 MiB
+        // at the address 1 MiB are free. The item has no data, so its data begins where that of the leaf ends.
+        let count = u32::from_le_bytes(block[96..100].try_into().unwrap());
+        block.copy_within(HEADER..HEADER + count as usize * ITEM, HEADER + ITEM);
+        let item = [&(1u64 << 20).to_le_bytes()[..], &[item::FREE_SPACE_EXTENT], &(4u64 << 20).to_le_bytes(), &((block.len() - HEADER) as u32).to_le_bytes(), &[0; 4]].concat();
+        block[HEADER..][..ITEM].copy_from_slice(&item);
+        block[96..100].copy_from_slice(&(count + 1).to_le_bytes());
+        let checksum = crc32c(&block[32..]).to_le_bytes();
+        block[..4].copy_from_slice(&checksum);
+        image.write_all_at(&block, start).expect("the image can be written");
+        edited += 1;
+    }
+    assert!(edited >= 2, "the leaf has two copies");
+    let after = scan();
+    assert_eq!(scan::count_wrong(&after.groups, after.sector_size), 0);
+    let free = |scan: &Scan| scan.groups.iter().map(|group| group.free.clone()).collect::<Vec<_>>();
+    assert_eq!(free(&after), free(&before));
 }
 
 #[test]

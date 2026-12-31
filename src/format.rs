@@ -464,8 +464,8 @@ impl Key {
 }
 
 /// How many bytes the header of a btree's block takes, and an item's or pointer's place after it.
-const HEADER: usize = 101;
-const ITEM: usize = 25;
+pub const HEADER: usize = 101;
+pub const ITEM: usize = 25;
 const POINTER: usize = 33;
 
 /// A block of a btree that passed `Block::check`.
