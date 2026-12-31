@@ -173,25 +173,29 @@ fn images_without_the_newer_trees() {
     check(&["--features", "^block-group-tree"], Compression::None);
 }
 
-#[test]
-fn free_space_that_is_not_in_a_chunk_is_left_out() {
-    let directory = Directory::new();
-    let path = make_image(&directory.0, &["--nodesize", "16k", "--csum", "crc32c"]);
-    let scan = || scan::scan(std::slice::from_ref(&path), None, Duration::from_secs(5), &|_| ()).expect("the scan works");
-    let before = scan();
-    let image = std::fs::File::options().read(true).write(true).open(&path).expect("the image can be opened");
+/// The options for an image that `add_free_space` can change.
+const PLAIN: [&str; 6] = ["--nodesize", "16k", "--csum", "crc32c", "--metadata", "dup"];
+
+/// Add an item to the free space tree on the image `path`, made with the options PLAIN, that says that the `length`
+/// bytes at the logical address `address` are free. `scan` is a scan of the image as it is.
+fn add_free_space(path: &Path, scan: &Scan, address: u64, length: u64) {
+    let tree = scan.trees.iter().find(|tree| tree.id == tree::FREE_SPACE).expect("the image has a free space tree");
+    assert_eq!(tree.level, 0, "the tree is a single leaf");
+    let image = std::fs::File::options().read(true).write(true).open(path).expect("the image can be opened");
     let mut block = [0; 16 << 10];
     let mut edited = 0;
     for start in (0..image.metadata().expect("the image is there").len()).step_by(block.len()) {
         image.read_exact_at(&mut block, start).expect("the image can be read");
-        if block[32..48] != before.fsid.0 || block[88..96] != tree::FREE_SPACE.to_le_bytes() {
+        // Earlier generations of the leaf are still on the image too.
+        if block[32..48] != scan.fsid.0 || block[80..88] != tree.generation.to_le_bytes() || block[88..96] != tree::FREE_SPACE.to_le_bytes() {
             continue;
         }
-        // Add an item at the start of the leaf, as versions of mkfs.btrfs before 6.16.1 left it there: 4 MiB
-        // at the address 1 MiB are free. The item has no data, so its data begins where that of the leaf ends.
         let count = u32::from_le_bytes(block[96..100].try_into().unwrap());
+        // The new item comes first, whatever its address is: btratlas doesn't need the items to be in order.
         block.copy_within(HEADER..HEADER + count as usize * ITEM, HEADER + ITEM);
-        let item = [&(1u64 << 20).to_le_bytes()[..], &[item::FREE_SPACE_EXTENT], &(4u64 << 20).to_le_bytes(), &((block.len() - HEADER) as u32).to_le_bytes(), &[0; 4]].concat();
+        // The item is only a key, so the place of its data is the end of the block, and the length of its data is 0.
+        let place = (block.len() - HEADER) as u32;
+        let item = [&address.to_le_bytes()[..], &[item::FREE_SPACE_EXTENT], &length.to_le_bytes(), &place.to_le_bytes(), &[0; 4]].concat();
         block[HEADER..][..ITEM].copy_from_slice(&item);
         block[96..100].copy_from_slice(&(count + 1).to_le_bytes());
         let checksum = crc32c(&block[32..]).to_le_bytes();
@@ -199,7 +203,19 @@ fn free_space_that_is_not_in_a_chunk_is_left_out() {
         image.write_all_at(&block, start).expect("the image can be written");
         edited += 1;
     }
-    assert!(edited >= 2, "the leaf has two copies");
+    assert_eq!(edited, 2, "both copies of the leaf were changed");
+}
+
+#[test]
+fn free_space_that_is_not_in_a_chunk_is_left_out() {
+    let directory = Directory::new();
+    let path = make_image(&directory.0, &PLAIN);
+    let scan = || scan::scan(std::slice::from_ref(&path), None, Duration::from_secs(20), &|_| ()).expect("the scan works");
+    let before = scan();
+    // As versions of mkfs.btrfs before 6.16.1 leave it there.
+    let (address, length) = (1 << 20, 4 << 20);
+    assert!(before.group_at(address).is_none(), "no chunk is there");
+    add_free_space(&path, &before, address, length);
     let after = scan();
     assert_eq!(scan::count_wrong(&after.groups, after.sector_size), 0);
     let free = |scan: &Scan| scan.groups.iter().map(|group| group.free.clone()).collect::<Vec<_>>();

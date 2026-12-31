@@ -238,7 +238,8 @@ fn read_free(places: &Places) -> Result<Vec<Vec<(u32, u32)>>, String> {
     })?;
     let mut free: Vec<Vec<(u32, u32)>> = vec![Vec::new(); places.starts.len()];
     for (address, length) in ranges.into_iter().flatten() {
-        // Versions of mkfs.btrfs before 6.16.1 delete their temporary chunks, but leave the free space of those in the tree.
+        // Versions of mkfs.btrfs before 6.16.1 delete temporary chunks, but leave the free space of those in the tree.
+        // Such free space can also be between chunks that still exist.
         let Some((group, start)) = places.group_of(address) else {
             continue;
         };
