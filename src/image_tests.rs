@@ -223,6 +223,19 @@ fn free_space_that_is_not_in_a_chunk_is_left_out() {
 }
 
 #[test]
+fn free_space_beyond_the_end_of_its_chunk_is_an_error() {
+    let directory = Directory::new();
+    let path = make_image(&directory.0, &PLAIN);
+    let scan = || scan::scan(std::slice::from_ref(&path), None, Duration::from_secs(20), &|_| ());
+    let before = scan().expect("the scan works");
+    let last = before.groups.last().expect("there are chunks");
+    let sector = u64::from(before.sector_size);
+    let address = last.start + last.chunk.length - sector;
+    add_free_space(&path, &before, address, 2 * sector);
+    assert_eq!(scan().expect_err("the scan fails"), format!("the free space at {address} goes beyond the end of its chunk"));
+}
+
+#[test]
 fn a_filesystem_that_is_too_new_is_refused() {
     let directory = Directory::new();
     let path = make_image(&directory.0, &[]);

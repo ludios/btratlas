@@ -243,6 +243,10 @@ fn read_free(places: &Places) -> Result<Vec<Vec<(u32, u32)>>, String> {
         let Some((group, start)) = places.group_of(address) else {
             continue;
         };
+        let last = address.saturating_add(length).saturating_sub(1);
+        if places.group_of(last).is_none_or(|(group_of_last, _)| group_of_last != group) {
+            return Err(format!("the free space at {address} goes beyond the end of its chunk"));
+        }
         let length = (length / sector) as u32;
         // A range that goes on from one bitmap to the next was cut in two.
         match free[group].last_mut() {
